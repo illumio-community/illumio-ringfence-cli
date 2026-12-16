@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "application": "checkout",
+  "observation_window_hours": 24,
+  "status": "proposed",
+  "candidates": [
+    {
+      "id": "C-001",
+      "consumer": {"app": "checkout", "role": "web", "env": "test", "location": "lab"},
+      "provider": {"app": "checkout", "role": "db", "env": "test", "location": "lab"},
+      "service": {"protocol": "tcp", "port": 5432},
+      "evidence_flow_ids": ["F-001"],
+      "observations": 73
+    }
+  ],
+  "needs_review": [
+    {
+      "evidence_flow_ids": ["F-002"],
+      "observations": 4,
+      "reason": "Missing source labels; no allowance proposed"
+    }
+  ]
+}
