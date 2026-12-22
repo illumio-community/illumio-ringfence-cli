@@ -1,0 +1,16 @@
+; Copy this file to illumio.ini and edit it.
+; Pass the API secret in the ILLUMIO_API_SECRET environment variable.
+[pce]
+url = https://xxx.illum.io:443
+org_id = 1
+api_key = api_xxxxxxxxxxxxxxxx
+; api_secret =
+; Path to your company's CA certificate file, if a proxy inspects TLS traffic
+ca_bundle =
+
+; Keys of the label types the tool uses. Change them only if your PCE uses other keys
+[labels]
+app = app
+env = env
+role = role
+loc = loc
