@@ -275,14 +275,18 @@ def render_report(plan):
     if plan.get("scope"):
         L.append("- Scope: " + ", ".join("{}={}".format(x["key"], x["value"]) for x in plan["scope"]))
     for label, key in (("Workloads", "workload_count"), ("Traffic days", "traffic_days"),
-                       ("Direction", "direction"), ("Made", "generated_at"),
+                       ("Outbound", "direction"), ("Made", "generated_at"),
                        ("Tool", "tool_version")):
         if plan.get(key) is not None:
-            L.append("- {}: {}".format(label, plan[key]))
+            value = plan[key]
+            if key == "direction":
+                # the option that made the plan: --outbound observed or none
+                value = {"both": "observed", "in": "none"}.get(value, value)
+            L.append("- {}: {}".format(label, value))
     L.append("")
     if plan.get("notes"):
         L += ["## Notes", ""] + ["- " + _md(n) for n in plan["notes"]] + [""]
-    L += ["## Rules", "", "The `apply` command adds these rules to the draft policy.", ""]
+    L += ["## Rules", "", "The apply command adds these rules to the draft policy.", ""]
     order = [main_key] + [k for k in rulesets if k != main_key]
     for key in order:
         rsp = rulesets.get(key)
@@ -312,7 +316,7 @@ def render_report(plan):
         L.append("")
     review = plan.get("manual_review") or []
     if review:
-        L += ["## Needs review", "", "No rules were made for the traffic below, so the `apply` command will not allow it.", ""]
+        L += ["## Needs review", "", "No rules were made for the traffic below, so the apply command will not allow it.", ""]
         wl = [m for m in review if m.get("kind") != "ip"]
         if wl:
             L += ["### Workloads without labels", "", "| Direction | Peer | Services | Connections | What to do |",
@@ -443,7 +447,7 @@ def cmd_apply(args):
     except ValueError as e:
         raise SystemExit("The plan file is not valid JSON: {}".format(e))
     if not isinstance(plan, dict) or "rules" not in plan:
-        raise SystemExit("The file is not a plan made by `plan`: " + args.plan)
+        raise SystemExit("The file is not a plan made by the plan command: " + args.plan)
     c, cfg = _client(args)
     if plan.get("pce") and plan["pce"].rstrip("/") != cfg["url"].rstrip("/") and not args.force:
         raise SystemExit("The plan was made on {} but you are connected to {}. Use --force to go on."

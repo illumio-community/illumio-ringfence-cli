@@ -3,7 +3,7 @@
 - Scope: app=CRM, env=Prod
 - Workloads: 2
 - Traffic days: 35
-- Direction: both
+- Outbound: observed
 - Made: 2026-01-01T00:00:00Z
 - Tool: 0.5.0
 
@@ -17,11 +17,11 @@
 - Skipped 1 services on port 0, which usually come from IP fragments.
 - Outbound rules go into the destination apps' policies, so other apps' policies change too.
 - The plan covers only traffic seen in the last 35 days. Traffic that runs less often, such as monthly batch jobs, year-end work or DR failover, is not in it. Add rules for it before Full Enforcement, or plan again with a longer --days.
-- Next: run `apply`, check with `verify`, review in Draft View and provision, then move the workloads to Full Enforcement.
+- Next: run the apply command, check with the verify command, review in Draft View and provision, then move the workloads to Full Enforcement.
 
 ## Rules
 
-The `apply` command adds these rules to the draft policy.
+The apply command adds these rules to the draft policy.
 
 ### Policy: CRM \| Prod (new)
 
@@ -63,7 +63,7 @@ Policy of another app, app=Web, env=Prod. Rules for traffic from the target app 
 
 ## Needs review
 
-No rules were made for the traffic below, so the `apply` command will not allow it.
+No rules were made for the traffic below, so the apply command will not allow it.
 
 ### Workloads without labels
 

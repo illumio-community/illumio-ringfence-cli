@@ -1022,7 +1022,8 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
         pb.notes.append("The plan covers only traffic seen in the last {} days. Traffic that runs less often, "
                         "such as monthly batch jobs, year-end work or DR failover, is not in it. Add rules for "
                         "it before Full Enforcement, or plan again with a longer --days.".format(days))
-    pb.notes.append("Next: run `apply`, check with `verify`, review in Draft View and provision, then move the workloads to Full Enforcement.")
+    pb.notes.append("Next: run the apply command, check with the verify command, review in Draft View and provision, "
+                    "then move the workloads to Full Enforcement.")
 
     if not allow_from_traffic:
         if an_in:
