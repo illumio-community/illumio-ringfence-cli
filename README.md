@@ -17,6 +17,7 @@ This README covers basic usage. Settings, what each command does, and the option
   - [Step 3: check for Full Enforcement with the verify command](#step-3-check-for-full-enforcement-with-the-verify-command)
 - [Examples](#examples)
 - [Detailed guide](#detailed-guide)
+- [Contributing](#contributing)
 - [License](#license)
 
 ## Ringfencing with this tool
@@ -127,6 +128,10 @@ The traffic shown is what the PCE would block under Full Enforcement. If the pla
 - what `apply` and `verify` do, and their options
 - testing
 - tested environments
+
+## Contributing
+
+See [Contributing](CONTRIBUTING.md) before opening a contribution. This is a community project.
 
 ## License
 

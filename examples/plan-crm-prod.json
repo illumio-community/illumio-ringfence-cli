@@ -95,7 +95,7 @@
       "kind": "intra_scope",
       "summary": "[allow] All Workloads -> All Workloads : All Services (intra-scope)",
       "body": {
-        "description": "[illumio-rf] ringfence intra-scope | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] ringfence intra-scope | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
             "actors": "ams"
@@ -121,16 +121,12 @@
       "direction": "in",
       "type": "allow",
       "kind": "inbound",
-      "summary": "[check: was blocked] [allow] app=Backup AND env=Prod -> role=DB : 5432/TCP (extra-scope)",
+      "summary": "[check: was blocked] [allow] app=Backup AND env=Prod -> All Workloads : 5432/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from app=Backup,env=Prod | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from app=Backup,env=Prod | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -164,16 +160,12 @@
       "direction": "in",
       "type": "allow",
       "kind": "inbound",
-      "summary": "[allow] app=CRM AND env=Dev -> role=AP : 22/TCP (extra-scope)",
+      "summary": "[allow] app=CRM AND env=Dev -> All Workloads : 22/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from app=CRM,env=Dev | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from app=CRM,env=Dev | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -207,16 +199,12 @@
       "direction": "in",
       "type": "allow",
       "kind": "inbound",
-      "summary": "[allow] app=Monitor AND env=Prod AND role=Mon -> role=AP : 9100/TCP, 161/UDP (extra-scope)",
+      "summary": "[allow] app=Monitor AND env=Prod -> All Workloads : S-ICMP, 9100/TCP, 161/UDP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from app=Monitor,env=Prod,role=Mon | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from app=Monitor,env=Prod | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -233,16 +221,13 @@
               "key": "env",
               "value": "Prod"
             }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/23",
-              "key": "role",
-              "value": "Mon"
-            }
           }
         ],
         "ingress_services": [
+          {
+            "href": "/orgs/1/sec_policy/draft/services/2",
+            "name": "S-ICMP"
+          },
           {
             "proto": 6,
             "port": 9100
@@ -261,70 +246,12 @@
       "direction": "in",
       "type": "allow",
       "kind": "inbound",
-      "summary": "[allow] app=Monitor AND env=Prod AND role=Mon -> role=DB : S-ICMP, 161/UDP (extra-scope)",
+      "summary": "[allow] app=Web AND env=Prod -> All Workloads : 443/TCP, 445/TCP, 8080-8083/TCP, 8443/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from app=Monitor,env=Prod,role=Mon | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from app=Web,env=Prod | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
-            }
-          }
-        ],
-        "consumers": [
-          {
-            "label": {
-              "href": "/orgs/1/labels/21",
-              "key": "app",
-              "value": "Monitor"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/2",
-              "key": "env",
-              "value": "Prod"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/23",
-              "key": "role",
-              "value": "Mon"
-            }
-          }
-        ],
-        "ingress_services": [
-          {
-            "href": "/orgs/1/sec_policy/draft/services/2",
-            "name": "S-ICMP"
-          },
-          {
-            "proto": 17,
-            "port": 161
-          }
-        ],
-        "unscoped_consumers": true
-      }
-    },
-    {
-      "id": "6",
-      "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
-      "direction": "in",
-      "type": "allow",
-      "kind": "inbound",
-      "summary": "[allow] app=Web AND env=Prod AND role=Web -> role=AP : 443/TCP, 8080-8083/TCP, 8443/TCP (extra-scope)",
-      "body": {
-        "description": "[illumio-rf] inbound from app=Web,env=Prod,role=Web | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
-        "providers": [
-          {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -341,19 +268,16 @@
               "key": "env",
               "value": "Prod"
             }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/8",
-              "key": "role",
-              "value": "Web"
-            }
           }
         ],
         "ingress_services": [
           {
             "proto": 6,
             "port": 443
+          },
+          {
+            "proto": 6,
+            "port": 445
           },
           {
             "proto": 6,
@@ -369,21 +293,17 @@
       }
     },
     {
-      "id": "7",
+      "id": "6",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "in",
       "type": "allow",
       "kind": "inbound",
-      "summary": "[check: ports 49152+] [allow] app=Web AND env=Prod AND role=Web -> role=AP : 51515/TCP (extra-scope)",
+      "summary": "[check: ports 49152+] [allow] app=Web AND env=Prod -> All Workloads : 51515/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from app=Web,env=Prod,role=Web (ports 49152+) | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from app=Web,env=Prod (ports 49152+) | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -399,13 +319,6 @@
               "href": "/orgs/1/labels/2",
               "key": "env",
               "value": "Prod"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/8",
-              "key": "role",
-              "value": "Web"
             }
           }
         ],
@@ -419,71 +332,17 @@
       }
     },
     {
-      "id": "8",
-      "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
-      "direction": "in",
-      "type": "allow",
-      "kind": "inbound",
-      "summary": "[allow] app=Web AND env=Prod AND role=Web -> role=DB : 445/TCP (extra-scope)",
-      "body": {
-        "description": "[illumio-rf] inbound from app=Web,env=Prod,role=Web | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
-        "providers": [
-          {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
-            }
-          }
-        ],
-        "consumers": [
-          {
-            "label": {
-              "href": "/orgs/1/labels/3",
-              "key": "app",
-              "value": "Web"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/2",
-              "key": "env",
-              "value": "Prod"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/8",
-              "key": "role",
-              "value": "Web"
-            }
-          }
-        ],
-        "ingress_services": [
-          {
-            "proto": 6,
-            "port": 445
-          }
-        ],
-        "unscoped_consumers": true
-      }
-    },
-    {
-      "id": "9",
+      "id": "7",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "in",
       "type": "allow",
       "kind": "inbound_iplist",
-      "summary": "[disabled: possible scan, 120 ports] [allow] IP list:Datacenter -> role=DB : 1-120/TCP (extra-scope)",
+      "summary": "[disabled: possible scan, 120 ports] [allow] IP list:Datacenter -> All Workloads : 1-120/TCP (extra-scope)",
       "body": {
-        "description": "[scan?] [illumio-rf] inbound from IP list Datacenter | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[scan?] [illumio-rf] inbound from IP list Datacenter | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -506,21 +365,17 @@
       }
     },
     {
-      "id": "10",
+      "id": "8",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "in",
       "type": "allow",
       "kind": "inbound_iplist",
-      "summary": "[allow] IP list:Datacenter -> role=DB : 443/TCP (extra-scope)",
+      "summary": "[allow] IP list:Datacenter -> All Workloads : 443/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from IP list Datacenter | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from IP list Datacenter | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -541,21 +396,17 @@
       }
     },
     {
-      "id": "11",
+      "id": "9",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "in",
       "type": "allow",
       "kind": "inbound_iplist",
-      "summary": "[allow] IP list:Internal -> role=AP : 443/TCP, 8443/TCP (extra-scope)",
+      "summary": "[allow] IP list:Internal -> All Workloads : 443/TCP, 8443/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from IP list Internal | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from IP list Internal | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -580,21 +431,17 @@
       }
     },
     {
-      "id": "12",
+      "id": "10",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "in",
       "type": "allow",
       "kind": "inbound_iplist",
-      "summary": "[allow] IP list:Partner-v6 -> role=AP : 443/TCP (extra-scope)",
+      "summary": "[allow] IP list:Partner-v6 -> All Workloads : 443/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] inbound from IP list Partner-v6 | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] inbound from IP list Partner-v6 | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -615,14 +462,14 @@
       }
     },
     {
-      "id": "13",
+      "id": "11",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "out",
       "type": "allow",
       "kind": "outbound_iplist",
-      "summary": "[allow] role=AP -> IP list:External : 53/TCP, 53/UDP (intra-scope)",
+      "summary": "[allow] All Workloads -> IP list:External : 53/TCP, 53/UDP (intra-scope)",
       "body": {
-        "description": "[illumio-rf] outbound to IP list External | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] outbound to IP list External | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
             "ip_list": {
@@ -633,11 +480,7 @@
         ],
         "consumers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "ingress_services": [
@@ -654,14 +497,14 @@
       }
     },
     {
-      "id": "14",
+      "id": "12",
       "ruleset": "app:/orgs/1/labels/1|/orgs/1/labels/2",
       "direction": "out",
       "type": "allow",
       "kind": "outbound_iplist",
-      "summary": "[allow] role=AP -> IP list:Partner-v6 : 443/TCP (intra-scope)",
+      "summary": "[allow] All Workloads -> IP list:Partner-v6 : 443/TCP (intra-scope)",
       "body": {
-        "description": "[illumio-rf] outbound to IP list Partner-v6 | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] outbound to IP list Partner-v6 | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
             "ip_list": {
@@ -672,11 +515,7 @@
         ],
         "consumers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
+            "actors": "ams"
           }
         ],
         "ingress_services": [
@@ -689,14 +528,14 @@
       }
     },
     {
-      "id": "15",
+      "id": "13",
       "ruleset": "app:/orgs/1/labels/2|/orgs/1/labels/22",
       "direction": "out",
       "type": "allow",
       "kind": "outbound",
-      "summary": "[allow] app=CRM AND env=Prod AND role=DB -> All Workloads : 873/TCP (extra-scope)",
+      "summary": "[allow] app=CRM AND env=Prod -> All Workloads : 873/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] outbound from app=CRM,env=Prod | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] outbound from app=CRM,env=Prod | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
             "actors": "ams"
@@ -716,13 +555,6 @@
               "key": "env",
               "value": "Prod"
             }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
-            }
           }
         ],
         "ingress_services": [
@@ -735,21 +567,17 @@
       }
     },
     {
-      "id": "16",
+      "id": "14",
       "ruleset": "app:/orgs/1/labels/2|/orgs/1/labels/3",
       "direction": "out",
       "type": "allow",
       "kind": "outbound",
-      "summary": "[allow] app=CRM AND env=Prod AND role=AP -> role=Web : 443/TCP (extra-scope)",
+      "summary": "[allow] app=CRM AND env=Prod -> All Workloads : 443/TCP (extra-scope)",
       "body": {
-        "description": "[illumio-rf] outbound from app=CRM,env=Prod | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
+        "description": "[illumio-rf] outbound from app=CRM,env=Prod | illumio-rf v0.5.0 2026-01-01 / traffic 2025-11-27..2026-01-01 (35d)",
         "providers": [
           {
-            "label": {
-              "href": "/orgs/1/labels/8",
-              "key": "role",
-              "value": "Web"
-            }
+            "actors": "ams"
           }
         ],
         "consumers": [
@@ -765,63 +593,6 @@
               "href": "/orgs/1/labels/2",
               "key": "env",
               "value": "Prod"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/7",
-              "key": "role",
-              "value": "AP"
-            }
-          }
-        ],
-        "ingress_services": [
-          {
-            "proto": 6,
-            "port": 443
-          }
-        ],
-        "unscoped_consumers": true
-      }
-    },
-    {
-      "id": "17",
-      "ruleset": "app:/orgs/1/labels/2|/orgs/1/labels/3",
-      "direction": "out",
-      "type": "allow",
-      "kind": "outbound",
-      "summary": "[allow] app=CRM AND env=Prod AND role=DB -> role=Web : 443/TCP (extra-scope)",
-      "body": {
-        "description": "[illumio-rf] outbound from app=CRM,env=Prod | illumio-rf v0.5.0 2026-12-22 / traffic 2026-11-17..2026-12-22 (35d)",
-        "providers": [
-          {
-            "label": {
-              "href": "/orgs/1/labels/8",
-              "key": "role",
-              "value": "Web"
-            }
-          }
-        ],
-        "consumers": [
-          {
-            "label": {
-              "href": "/orgs/1/labels/1",
-              "key": "app",
-              "value": "CRM"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/2",
-              "key": "env",
-              "value": "Prod"
-            }
-          },
-          {
-            "label": {
-              "href": "/orgs/1/labels/6",
-              "key": "role",
-              "value": "DB"
             }
           }
         ],

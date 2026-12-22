@@ -7,6 +7,7 @@
 
 import datetime as _dt
 import json
+import re
 from collections import defaultdict
 
 from . import __version__
@@ -24,8 +25,13 @@ TYPE_LABELS = {"allow": "allow", "deny": "deny", "override_deny": "override deny
 
 
 # --------------------------------------------------------------- helpers
+def _utcnow():
+    """The current time. Every date the tool writes comes from here."""
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
 def _now_iso():
-    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 DYNAMIC_PORT_MIN = 49152  # start of the dynamic and private port range
@@ -33,7 +39,7 @@ DYNAMIC_PORT_MIN = 49152  # start of the dynamic and private port range
 
 def provenance(days=None, use_traffic=True):
     """Text added to rule descriptions, e.g. illumio-rf v0.5.0 2026-12-16 / traffic 2026-11-11..2026-12-16 (35d)"""
-    today = _dt.datetime.now(_dt.timezone.utc)
+    today = _utcnow()
     s = "illumio-rf v{} {}".format(__version__, today.strftime("%Y-%m-%d"))
     if use_traffic and days:
         start = today - _dt.timedelta(days=days)
@@ -42,7 +48,7 @@ def provenance(days=None, use_traffic=True):
 
 
 def _days_ago_iso(days):
-    t = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)
+    t = _utcnow() - _dt.timedelta(days=days)
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -109,13 +115,26 @@ def _api_service(s):
     return {k: s[k] for k in ("port", "to_port", "proto") if k in s}
 
 
-def _canon_rule(body, rule_type="allow"):
+_DEFAULT_RESOLVE = {"providers": ["workloads"], "consumers": ["workloads"]}
+
+
+def _canon_rule(body, rule_type="allow", with_enabled=True):
+    """What makes two rules the same: everything that changes which traffic they allow.
+
+    with_enabled=False compares the rules as if both were enabled.
+    """
     def actors(lst):
         return tuple(sorted(json.dumps(_api_actor(a), sort_keys=True) for a in lst or []))
-    return (actors(body.get("consumers")), actors(body.get("providers")),
-            tuple(sorted(json.dumps(_api_service(s), sort_keys=True)
-                         for s in body.get("ingress_services") or [])),
-            bool(body.get("unscoped_consumers")), rule_type)
+    resolve = body.get("resolve_labels_as") or _DEFAULT_RESOLVE
+    out = (actors(body.get("consumers")), actors(body.get("providers")),
+           tuple(sorted(json.dumps(_api_service(s), sort_keys=True)
+                        for s in body.get("ingress_services") or [])),
+           bool(body.get("unscoped_consumers")), rule_type,
+           tuple(sorted(resolve.get("providers") or [])), tuple(sorted(resolve.get("consumers") or [])),
+           bool(body.get("sec_connect")), bool(body.get("stateless")), bool(body.get("machine_auth")))
+    if with_enabled:
+        out += (body.get("enabled", True) is not False,)
+    return out
 
 
 def _existing_rule_type(r):
@@ -137,6 +156,9 @@ def detect_rule_schema(client):
             if "destinations" in r or "sources" in r:
                 return "new"
     return None
+
+
+UNSUPPORTED_SETTINGS = ("sec_connect", "stateless", "machine_auth")
 
 
 def to_api_body(body, schema, rule_type="allow"):
@@ -207,6 +229,9 @@ def analyze_flows(flows, scope_labels, direction="in", group_keys=("app", "env",
     """
     me_side, peer_side = ("dst", "src") if direction == "in" else ("src", "dst")
     intra = defaultdict(int)
+    intra_dec = defaultdict(int)
+    intra_svc_dec = defaultdict(int)
+    skipped = defaultdict(int)  # reason -> flows left out, for the notes
     groups = {}
     unlabeled_ips = defaultdict(lambda: defaultdict(int))
     unlabeled_wls = defaultdict(lambda: defaultdict(int))
@@ -220,11 +245,21 @@ def analyze_flows(flows, scope_labels, direction="in", group_keys=("app", "env",
     for f in flows:
         me_labels = wl_labels((f.get(me_side) or {}).get("workload"))
         if not in_scope(me_labels):
+            # such as traffic to a virtual service, or a workload whose labels changed
+            skipped["not_scope"] += 1
             continue
         svc = f.get("service") or {}
         proto = svc.get("proto")
         port = svc.get("port")
-        if proto is None or (port is not None and port in exclude_ports):
+        if proto is None:
+            skipped["no_proto"] += 1
+            continue
+        if port is not None and port in exclude_ports:
+            skipped["excluded"] += 1
+            continue
+        if port is None and proto in (6, 17):
+            # a rule without a port would allow every TCP or UDP port
+            skipped["no_port"] += 1
             continue
         if port == 0 and proto in (6, 17):
             # port 0 is not used by normal traffic, often IP fragments. Count it only
@@ -242,6 +277,8 @@ def analyze_flows(flows, scope_labels, direction="in", group_keys=("app", "env",
             plabels = wl_labels(pwl)
             if in_scope(plabels):
                 intra[skey] += conns
+                intra_dec[f.get("policy_decision", "unknown")] += conns
+                intra_svc_dec[(skey, f.get("policy_decision", "unknown"))] += conns
                 continue
             chosen = [plabels[k] for k in group_keys if k in plabels]
             me_role = me_labels.get(role_key) if role_key else None
@@ -275,9 +312,15 @@ def analyze_flows(flows, scope_labels, direction="in", group_keys=("app", "env",
             p["svc_dec"][(skey, f.get("policy_decision", "unknown"))] += conns
 
     for g in groups.values():
-        g["services"] = {k: v for k, v in g["services"].items() if v >= min_connections}
+        kept = {k: v for k, v in g["services"].items() if v >= min_connections}
+        skipped["few"] += len(g["services"]) - len(kept)
+        g["services"] = kept
+    kept = {k: v for k, v in intra.items() if v >= min_connections}
+    skipped["few"] += len(intra) - len(kept)
+    intra = kept
     groups = {k: g for k, g in groups.items() if g["services"]}
-    return {"intra": dict(intra), "groups": groups,
+    return {"intra": intra, "intra_decisions": dict(intra_dec), "intra_svc_dec": dict(intra_svc_dec),
+            "skipped": dict(skipped), "groups": groups,
             "unlabeled_ips": {k: dict(v) for k, v in unlabeled_ips.items()},
             "unlabeled_workloads": {k: dict(v) for k, v in unlabeled_wls.items()},
             "high_ports": dict(high_ports),
@@ -303,20 +346,47 @@ def _ip_ranges(il):
 
 
 class IPListMatcher:
-    """Find the narrowest IP list that contains an address.
+    """Find the IP list that allows the fewest addresses among those that contain an address.
 
-    IP lists that cover every address, such as 'Any (0.0.0.0/0 and ::/0)', are left out:
+    A rule with an IP list allows every address in the list, so lists are compared by everything they
+    allow, not by the range that holds the address. Lists that cover every IPv4 or every IPv6 address,
+    such as 'Any (0.0.0.0/0 and ::/0)' or one made of 0.0.0.0/1 and 128.0.0.0/1, are left out:
     a rule with such a list would allow traffic from or to anywhere.
+    A list that also holds FQDNs allows those names too, so it is chosen only when no list without
+    FQDNs holds the address.
     """
 
     def __init__(self, ip_lists):
         import ipaddress
         self._ip = ipaddress.ip_address
         self.lists = []
+        self.fqdn_lists = []  # (IP list, its FQDN patterns)
         for il in ip_lists:
+            names = [str(f.get("fqdn") or "").lower() for f in il.get("fqdns") or [] if f.get("fqdn")]
+            if names:
+                self.fqdn_lists.append((il, names))
             inc, exc = _ip_ranges(il)
-            if inc and not any(n.prefixlen == 0 for n in inc):
-                self.lists.append((il, inc, exc))
+            if not inc:
+                continue
+            merged = {v: list(ipaddress.collapse_addresses([n for n in inc if n.version == v])) for v in (4, 6)}
+            if any(n.prefixlen == 0 for nets in merged.values() for n in nets):
+                continue
+            self.lists.append((il, inc, exc, (bool(names), self._size(merged, exc))))
+
+    @staticmethod
+    def _size(merged, exc):
+        """How many addresses the list allows: its ranges without the excluded ones."""
+        import ipaddress
+        total = 0
+        for v, nets in merged.items():
+            total += sum(n.num_addresses for n in nets)
+            for e in ipaddress.collapse_addresses([x for x in exc if x.version == v]):
+                for n in nets:
+                    if e.subnet_of(n):
+                        total -= e.num_addresses
+                    elif n.subnet_of(e):
+                        total -= n.num_addresses
+        return total
 
     def match(self, ip):
         try:
@@ -324,16 +394,23 @@ class IPListMatcher:
         except ValueError:
             return None
         best, size = None, None
-        for il, inc, exc in self.lists:
+        for il, inc, exc, s in self.lists:
             if any(a.version == n.version and a in n for n in exc):
                 continue
-            hit = [n for n in inc if a.version == n.version and a in n]
-            if not hit:
+            if not any(a.version == n.version and a in n for n in inc):
                 continue
-            s = min(n.num_addresses for n in hit)
             if size is None or s < size or (s == size and il.get("name", "") < best.get("name", "")):
                 best, size = il, s
         return best
+
+    def fqdn_match(self, fqdn):
+        """The IP lists whose FQDNs match the name, such as *.example.com for api.example.com."""
+        import fnmatch
+        name = (fqdn or "").lower().rstrip(".")
+        if not name:
+            return []
+        return sorted({il.get("name") or il.get("href") for il, pats in self.fqdn_lists
+                       if any(fnmatch.fnmatchcase(name, p.rstrip(".")) for p in pats)})
 
 
 def _svc_list(svc_counts):
@@ -446,20 +523,28 @@ def _find_ruleset(client, name):
     return None
 
 
-def _existing_canon(client, rs, notes):
-    have = {_canon_rule(r, "allow") for r in rs.get("rules") or []}
+def _pending_delete(obj):
+    """True if the draft deletes the object: it goes away when the draft is provisioned."""
+    return (obj or {}).get("update_type") == "delete"
+
+
+def _existing_rules(client, rs, notes):
+    """(rule, type) for every allow and deny rule in the rule set. Rules the draft deletes are left out."""
+    out = [(r, "allow") for r in rs.get("rules") or []]
     if "deny_rules" in rs:
         # the rule set already includes deny_rules, so no extra request is needed
-        for r in rs.get("deny_rules") or []:
-            have.add(_canon_rule(r, _existing_rule_type(r)))
-        return have
-    try:
-        for r in client.deny_rules(rs["href"]):
-            have.add(_canon_rule(r, _existing_rule_type(r)))
-    except PCEError as e:
-        notes.append("Could not read the deny rules of {}. Duplicates are checked against allow rules only: {}"
-                     .format(rs.get("name"), e))
-    return have
+        out += [(r, _existing_rule_type(r)) for r in rs.get("deny_rules") or []]
+    else:
+        try:
+            out += [(r, _existing_rule_type(r)) for r in client.deny_rules(rs["href"])]
+        except PCEError as e:
+            notes.append("Could not read the deny rules of {}. Duplicates are checked against allow rules only: {}"
+                         .format(rs.get("name"), e))
+    return [(r, t) for r, t in out if not _pending_delete(r)]
+
+
+def _existing_canon(client, rs, notes):
+    return {_canon_rule(r, t) for r, t in _existing_rules(client, rs, notes)}
 
 
 def _scope_key(scope):
@@ -506,6 +591,33 @@ def _scope_text(rs, client=None):
                  else names_by_href.get(a["label"]["href"], a["label"]["href"]) for a in sc]
         parts.append(" AND ".join(names) or "All")
     return " / ".join(parts)
+
+
+def _scan_ports(evidence):
+    """Ports used by one peer, which the scan check compares with the threshold.
+
+    For a rule of an IP list this is the most ports one IP address used, not all of them together.
+    """
+    ev = evidence or {}
+    if ev.get("no_scan_check"):
+        return 0
+    if ev.get("scan_ports") is not None:
+        return ev["scan_ports"]
+    return ev.get("ports_before_split") or len(ev.get("services") or {})
+
+
+def _merge_evidence(into, other):
+    if other.get("peer_ips"):
+        into["peer_ips"] = sorted(set(into.get("peer_ips") or []) | set(other["peer_ips"]))
+    for field in ("services", "policy_decisions"):
+        if isinstance(into.get(field), dict) and isinstance(other.get(field), dict):
+            for k, v in other[field].items():
+                into[field][k] = into[field].get(k, 0) + v
+    if isinstance(into.get("decisions_by_service"), dict) and isinstance(other.get("decisions_by_service"), dict):
+        for k, counts in other["decisions_by_service"].items():
+            mine = into["decisions_by_service"].setdefault(k, {})
+            for d, v in counts.items():
+                mine[d] = mine.get(d, 0) + v
 
 
 class PolicyConflict(PCEError):
@@ -569,10 +681,18 @@ class PlanBuilder:
         Raises PolicyConflict if a policy with this name has another scope or several scopes.
         """
         rs = next((x for x in self._all_rs if x.get("name") == name), None)
+        if rs and _pending_delete(rs):
+            raise PolicyConflict("The policy '{}' is deleted in the draft, so rules added to it would go away "
+                                 "when the draft is provisioned. Revert the deletion in Draft View first."
+                                 .format(name))
         if rs and not _scope_matches(rs, label_hrefs):
             raise PolicyConflict("The policy '{}' exists, but its scope is {}. The tool adds rules only to a "
                                  "policy whose only scope is exactly the planned one."
                                  .format(name, _scope_text(rs, self.client)))
+        if rs and rs.get("enabled") is False:
+            self.notes.append("The policy '{}' is disabled, so its rules do not take effect. Enable it on the PCE "
+                              "before you provision, or the traffic stays blocked under Full Enforcement."
+                              .format(name))
         return rs
 
     def add_named_ruleset(self, key, name, scopes, description, role):
@@ -630,8 +750,7 @@ class PlanBuilder:
         if not svcs:
             return
         high = [x for x in svcs if (x.get("port") or 0) >= DYNAMIC_PORT_MIN]
-        nports = len((evidence or {}).get("services") or {})
-        scan = self.scan_threshold and nports >= self.scan_threshold
+        scan = self.scan_threshold and _scan_ports(evidence) >= self.scan_threshold
         if high and len(high) < len(svcs) and not scan:
             # ports 49152+ are often replies: keep them in a rule of their own, so a person can drop it
             def ev_part(want_high):
@@ -675,7 +794,7 @@ class PlanBuilder:
         svcs = body["ingress_services"]
         if self.provenance and body.get("description"):
             body = dict(body, description="{} | {}".format(body["description"], self.provenance))
-        nports = (evidence or {}).get("ports_before_split") or len((evidence or {}).get("services") or {})
+        nports = _scan_ports(evidence)
         if self.scan_threshold and nports >= self.scan_threshold:
             # add the rule disabled so a person can decide on the PCE
             body = dict(body, enabled=False,
@@ -693,6 +812,9 @@ class PlanBuilder:
             # the PCE blocked this traffic: the rule would open it
             evidence = dict(ev, was_blocked=True)
             summary = "[check: was blocked] " + summary
+        if ev.get("no_role_label"):
+            # the peer has no role label, so the rule allows every role of its app
+            summary = "[check: no role label] " + summary
         if body.get("enabled") is False:
             summary = "[disabled: possible scan, {} ports] ".format(nports) + summary
         self.rules.append({"id": "", "ruleset": rs_key, "direction": direction, "type": rule_type,
@@ -715,21 +837,34 @@ class PlanBuilder:
 
     # -- finishing
     def finish(self, main_key=None):
-        have = {}
+        have, disabled = {}, {}
         for k, rs in self._rs_objs.items():
-            have[k] = _existing_canon(self.client, rs, self.notes) if rs else set()
-        merged, seen = [], set()
+            existing = _existing_rules(self.client, rs, self.notes) if rs else []
+            have[k] = {_canon_rule(r, t) for r, t in existing}
+            disabled[k] = {_canon_rule(r, t, with_enabled=False) for r, t in existing
+                           if r.get("enabled") is False}
+        merged, seen = [], {}
         for r in self.rules:
             c = (r["ruleset"],) + _canon_rule(r["body"], r["type"])
             if c in seen:
-                continue  # duplicate within the plan
-            seen.add(c)
+                # duplicate within the plan, such as two IP addresses of one IP list that used the same
+                # ports: keep one rule and the evidence of both
+                _merge_evidence(seen[c]["evidence"], r.get("evidence") or {})
+                continue
+            seen[c] = r
             merged.append(r)
         before = len(merged)
         self.rules = [r for r in merged
                       if _canon_rule(r["body"], r["type"]) not in have.get(r["ruleset"], set())]
         if before != len(self.rules):
             self.notes.append("Left out {} rules that already exist.".format(before - len(self.rules)))
+        for r in self.rules:
+            if r["body"].get("enabled", True) is not False and \
+                    _canon_rule(r["body"], r["type"], with_enabled=False) in disabled.get(r["ruleset"], set()):
+                r["summary"] = "[check: same as a disabled rule] " + r["summary"]
+                self.notes.append("The policy {} has a disabled rule that is the same as: {}. The apply command "
+                                  "adds an enabled rule. Keep one of them.".format(
+                                      self.rulesets[r["ruleset"]]["name"], r["body"].get("description", "")[:60]))
         used = [k for k in self.rulesets if k != main_key and any(r["ruleset"] == k for r in self.rules)]
         order = {k: i for i, k in enumerate([main_key] + used)}
         self.rules.sort(key=lambda r: order.get(r["ruleset"], 99))
@@ -739,15 +874,22 @@ class PlanBuilder:
 
 
 def _manual_items(an, direction):
+    """With --no-traffic-allow: every peer outside the app, in the same form as the other review items."""
     side = "source" if direction == "inbound" else "destination"
     out = []
-    for ip, svcs in sorted(an["unlabeled_ips"].items()):
-        out.append({"direction": direction, "peer_ip": ip, "services": _svc_evidence(svcs),
-                    "hint": "Unknown {}. Add it as an unmanaged workload with labels, "
-                            "or create an IP list and add a rule.".format(side)})
+
+    def item(kind, peer, svcs, hint, **extra):
+        out.append(dict({"direction": direction, "kind": kind, "peer": peer, "services": _svc_evidence(svcs),
+                         "connections": sum(svcs.values()), "hint": hint}, **extra))
+    for g in sorted(an["groups"].values(), key=lambda g: _labels_desc(g["labels"])):
+        item("workload", _labels_desc(g["labels"]), g["services"],
+             "No rule was made because of --no-traffic-allow. Add a rule by hand if the traffic is needed.")
     for host, svcs in sorted(an["unlabeled_workloads"].items()):
-        out.append({"direction": direction, "peer_workload": host, "services": _svc_evidence(svcs),
-                    "hint": "The {} workload has no labels. Label it, then run the plan command again.".format(side)})
+        item("workload", host, svcs,
+             "The {} workload has no labels. Label it, then run the plan command again.".format(side))
+    for ip, svcs in sorted(an["unlabeled_ips"].items(), key=lambda kv: (-sum(kv[1].values()), kv[0])):
+        item("address", ip, svcs,
+             "No rule was made because of --no-traffic-allow. Add a rule by hand if the traffic is needed.")
     return out
 
 
@@ -818,11 +960,21 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
     intra_svcs = [pb.all_services()] if intra_mode == "all" else \
         (_svc_list(an_in["intra"]) if an_in else [])
     if intra_svcs:
+        intra_ev = {}
+        if an_in:
+            kept = an_in["intra"]
+            intra_ev = {"services": _svc_evidence(kept),
+                        "policy_decisions": dict(an_in["intra_decisions"]),
+                        "decisions_by_service": _dec_by_svc({k: v for k, v in an_in["intra_svc_dec"].items()
+                                                             if k[0] in kept})}
+            if intra_mode == "all":
+                # All Services inside the app is the plan, not a sign of a port scan
+                intra_ev["no_scan_check"] = True
         pb.add(main, "intra", "allow", "intra_scope",
                {"description": "[illumio-rf] ringfence intra-scope",
                 "providers": [{"actors": "ams"}], "consumers": [{"actors": "ams"}],
                 "ingress_services": intra_svcs, "unscoped_consumers": False},
-               _svc_evidence(an_in["intra"]) if an_in else {})
+               intra_ev)
 
     def merged(analysis):
         """Merge groups with the same peer and the same role on our side."""
@@ -849,10 +1001,21 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
         # with --env, a peer without an env label would be allowed in every environment of its app
         return bool(env) and not any(lb["key"] == env_key for lb in lbs)
 
+    def no_loc(lbs):
+        # with --loc, a peer without a loc label would be allowed in every location
+        return bool(loc) and not any(lb["key"] == loc_key for lb in lbs)
+
+    def no_role(lbs):
+        # with --role, a peer without a role label would be allowed with every role of its app
+        return bool(use_role) and not any(lb["key"] == role_key for lb in lbs)
+
     review = []
+    few = [0]  # services left out by --min-connections after the analysis
 
     def to_review(direction, peer, services, hint, ips=None, kind="workload", fqdn=None):
-        services = {k: v for k, v in services.items() if v >= min_connections}
+        kept = {k: v for k, v in services.items() if v >= min_connections}
+        few[0] += len(services) - len(kept)
+        services = kept
         if services:
             item = {"direction": direction, "kind": kind, "peer": peer, "services": _svc_evidence(services),
                     "connections": sum(services.values()), "hint": hint}
@@ -866,6 +1029,8 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                   "labels, across apps. Add the " + app_key + " label, then run the plan command again.")
     hint_noenv = ("The {} has no " + env_key + " label, so a rule would allow its app in every environment. "
                   "Add the " + env_key + " label, then run the plan command again.")
+    hint_noloc = ("The {} has no " + loc_key + " label, so a rule would allow it in every location. "
+                  "Add the " + loc_key + " label, then run the plan command again.")
     hint_nolabel = "The {} workload has no labels. Label it, then run the plan command again."
     hint_noipl = "The {} is not in any IP list. Add it to an IP list, then run the plan command again."
 
@@ -877,6 +1042,9 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
             if no_env(g["labels"]):
                 to_review("inbound", _labels_desc(g["labels"]), g["services"], hint_noenv.format(side["inbound"]))
                 continue
+            if no_loc(g["labels"]):
+                to_review("inbound", _labels_desc(g["labels"]), g["services"], hint_noloc.format(side["inbound"]))
+                continue
             pb.add(main, "in", "allow", "inbound",
                    {"description": "[illumio-rf] inbound from " + _labels_desc(g["labels"]),
                     "providers": pb.role_actor(g["me_role"]),
@@ -885,7 +1053,8 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                     "unscoped_consumers": True},
                    {"services": _svc_evidence(g["services"]),
                     "policy_decisions": dict(g["decisions"]),
-                    "decisions_by_service": _dec_by_svc(g["svc_dec"])})
+                    "decisions_by_service": _dec_by_svc(g["svc_dec"]),
+                    "no_role_label": no_role(g["labels"])})
 
     # 2b. outbound: destination app rule set
     manual = []
@@ -899,6 +1068,10 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
             if no_env(g["labels"]):
                 to_review("outbound", _labels_desc(g["labels"]), g["services"],
                           hint_noenv.format(side["outbound"]))
+                continue
+            if no_loc(g["labels"]):
+                to_review("outbound", _labels_desc(g["labels"]), g["services"],
+                          hint_noloc.format(side["outbound"]))
                 continue
             try:
                 key = pb.app_ruleset(app_env)
@@ -917,7 +1090,8 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                     "unscoped_consumers": True},
                    {"services": _svc_evidence(g["services"]),
                     "policy_decisions": dict(g["decisions"]),
-                    "decisions_by_service": _dec_by_svc(g["svc_dec"])})
+                    "decisions_by_service": _dec_by_svc(g["svc_dec"]),
+                    "no_role_label": no_role(g["labels"])})
 
     # 2c. IP addresses in an IP list become rules. Unlabeled workloads and IP addresses in no IP list
     #     are listed for review and get no rule.
@@ -940,10 +1114,12 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                 scan = bool(scan_threshold) and len(p["services"]) >= scan_threshold
                 k = (il["href"], (p["me_role"] or {}).get("href"), p["ip"] if scan else None)
                 g = out.setdefault(k, {"ip_list": {"href": il["href"], "name": il.get("name")},
-                                       "me_role": p["me_role"], "ips": [],
+                                       "me_role": p["me_role"], "ips": [], "scan_ports": 0,
+                                       "has_fqdns": bool(il.get("fqdns")),
                                        "services": defaultdict(int), "decisions": defaultdict(int),
                                        "svc_dec": defaultdict(int)})
                 g["ips"].append(p["ip"])
+                g["scan_ports"] = max(g["scan_ports"], len(p["services"]))
                 for sv, v in p["services"].items():
                     g["services"][sv] += v
                 for d, v in p["decisions"].items():
@@ -952,12 +1128,18 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                     g["svc_dec"][d] += v
             hint = hint_noipl.format(side[direction])
             for name, u in sorted(unknown.items(), key=lambda kv: (-sum(kv[1]["services"].values()), kv[0])):
-                to_review(direction, name, u["services"], hint, u["ips"], kind="ip", fqdn=u["fqdn"])
+                by_name = matcher.fqdn_match(u["fqdn"])
+                h = hint if not by_name else (
+                    "The FQDN is in the IP list {}, but the tool finds IP lists only by IP address. Add a rule "
+                    "with that IP list by hand if the traffic is needed.".format(", ".join(by_name)))
+                to_review(direction, name, u["services"], h, u["ips"], kind="ip", fqdn=u["fqdn"])
             return sorted(out.values(), key=lambda g: (g["ip_list"]["name"] or "",
                                                        (g["me_role"] or {}).get("value", "")))
 
         def evid(services, extra, decisions=None, svc_dec=None):
-            services = {k: v for k, v in services.items() if v >= min_connections}
+            kept = {k: v for k, v in services.items() if v >= min_connections}
+            few[0] += len(services) - len(kept)
+            services = kept
             ev = dict({"services": _svc_evidence(services)}, **extra)
             if decisions:
                 ev["policy_decisions"] = dict(decisions)
@@ -965,13 +1147,20 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                 ev["decisions_by_service"] = _dec_by_svc(svc_dec)
             return services, ev
 
+        fqdn_lists = set()
+
+        def ipl_extra(g):
+            if g["has_fqdns"]:
+                fqdn_lists.add(g["ip_list"]["name"] or g["ip_list"]["href"])
+            return {"peer_ips": sorted(g["ips"]), "scan_ports": g["scan_ports"]}
+
         for way, an in (("inbound", an_in), ("outbound", an_out)):
             for p in sorted((an or {}).get("peer_workloads") or [], key=lambda p: p["workload"]["name"] or ""):
                 to_review(way, "workload " + (p["workload"]["name"] or ""), p["services"],
                           hint_nolabel.format(side[way]))
         if an_in:
             for g in iplist_groups(an_in, "inbound"):
-                svcs, ev = evid(g["services"], {"peer_ips": sorted(g["ips"])}, g["decisions"], g["svc_dec"])
+                svcs, ev = evid(g["services"], ipl_extra(g), g["decisions"], g["svc_dec"])
                 if svcs:
                     pb.add(main, "in", "allow", "inbound_iplist",
                            {"description": "[illumio-rf] inbound from IP list " + (g["ip_list"]["name"] or ""),
@@ -980,13 +1169,16 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                             "ingress_services": _svc_list(svcs), "unscoped_consumers": True}, ev)
         if an_out:
             for g in iplist_groups(an_out, "outbound"):
-                svcs, ev = evid(g["services"], {"peer_ips": sorted(g["ips"])}, g["decisions"], g["svc_dec"])
+                svcs, ev = evid(g["services"], ipl_extra(g), g["decisions"], g["svc_dec"])
                 if svcs:
                     pb.add(main, "out", "allow", "outbound_iplist",
                            {"description": "[illumio-rf] outbound to IP list " + (g["ip_list"]["name"] or ""),
                             "providers": [{"ip_list": dict(g["ip_list"])}],
                             "consumers": pb.role_actor(g["me_role"]),
                             "ingress_services": _svc_list(svcs), "unscoped_consumers": False}, ev)
+        if fqdn_lists:
+            pb.notes.append("The IP lists {} also hold FQDNs, so their rules allow those names too. Check that "
+                            "this is intended.".format(", ".join(sorted(fqdn_lists))))
     if review:
         pb.notes.append("No rules were made for {} peers, which are listed under 'Needs review'. Label them "
                         "or add them to IP lists, then run the plan command again.".format(len(review)))
@@ -1005,6 +1197,26 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
         pb.notes.append("{1} peers used {0} or more ports and may be port scans. Their rules are "
                         "disabled. Check them on the PCE before enabling them."
                         .format(scan_threshold, len(scans)))
+    norole = [r for r in pb.rules if (r.get("evidence") or {}).get("no_role_label")]
+    if norole:
+        pb.notes.append("{} rules marked [check: no role label] are for peers without a role label, so they "
+                        "allow every role of the peer's app. Add the role label and plan again if that is "
+                        "too wide.".format(len(norole)))
+    sk = defaultdict(int)
+    for a in (an_in, an_out):
+        for k, v in ((a or {}).get("skipped") or {}).items():
+            sk[k] += v
+    if sk["excluded"]:
+        pb.notes.append("Left out {} flows on the ports given with --exclude-port.".format(sk["excluded"]))
+    if sk["few"] or few[0]:
+        pb.notes.append("Left out {} services with fewer than {} connections, because of --min-connections. "
+                        "They are not under 'Needs review' either.".format(sk["few"] + few[0], min_connections))
+    if sk["no_port"]:
+        pb.notes.append("Skipped {} TCP or UDP flows without a port. A rule for them would allow every port."
+                        .format(sk["no_port"]))
+    if sk["not_scope"] or sk["no_proto"]:
+        pb.notes.append("Skipped {} flows whose workload on the target app's side is not in the scope, such as "
+                        "traffic to a virtual service, or that have no protocol.".format(sk["not_scope"] + sk["no_proto"]))
     zero = sum(1 for a in (an_in, an_out) for k in ((a or {}).get("high_ports") or {}) if k[0] == 0)
     if zero:
         pb.notes.append("Skipped {} services on port 0, which usually come from IP fragments.".format(zero))
@@ -1020,7 +1232,7 @@ def build_plan(client, app, env=None, days=35, use_traffic=True, ruleset_name=No
                         "it, so before you switch, plan again with --outbound observed.")
     if use_traffic:
         pb.notes.append("The plan covers only traffic seen in the last {} days. Traffic that runs less often, "
-                        "such as monthly batch jobs, year-end work or DR failover, is not in it. Add rules for "
+                        "such as quarterly or year-end work or DR failover, is not in it. Add rules for "
                         "it before Full Enforcement, or plan again with a longer --days.".format(days))
     pb.notes.append("Next: run the apply command, check with the verify command, review in Draft View and provision, "
                     "then move the workloads to Full Enforcement.")
@@ -1077,11 +1289,13 @@ def verify(client, app, env=None, days=35, app_key="app", env_key="env",
     start, end = _days_ago_iso(days), _now_iso()
     flows = []
     notes = []
+    truncated = False
     for name, src, dst in (("in", [[]], scope_q), ("out", scope_q, [[]])):
         got = client.traffic_query(src, dst, start, end, max_results=max_results,
                                    query_name="illumio-rf verify " + name,
                                    update_rules=update_rules)
         if len(got) >= max_results:
+            truncated = True
             notes.append("{} traffic hit the limit of {} flows, so some traffic was not checked. "
                          "Raise --max-results up to 200000 or shorten --days."
                          .format("Inbound" if name == "in" else "Outbound", max_results))
@@ -1090,15 +1304,20 @@ def verify(client, app, env=None, days=35, app_key="app", env_key="env",
             flows.append(f)
     seen = set()
     have_draft = False
+    undecided = 0
     blocked = defaultdict(int)
     for f in flows:
-        key = json.dumps([f.get("src", {}).get("ip"), f.get("dst", {}).get("ip"),
-                          f.get("service"), f.get("timestamp_range")], sort_keys=True)
-        if key in seen:  # traffic inside the app shows up in both directions
+        # traffic inside the app shows up in both directions. Everything that tells two flows apart is
+        # in the key, the decision too, so a blocked flow is never dropped as a copy of an allowed one.
+        key = json.dumps([(f.get("src") or {}).get("ip"), (f.get("dst") or {}).get("ip"),
+                          f.get("service"), f.get("icmp_type"), f.get("icmp_code"), f.get("timestamp_range"),
+                          f.get("draft_policy_decision")], sort_keys=True)
+        if key in seen:
             continue
         seen.add(key)
         d = f.get("draft_policy_decision")
         if d is None:
+            undecided += 1
             continue
         have_draft = True
         if not str(d).startswith("allowed"):
@@ -1111,6 +1330,9 @@ def verify(client, app, env=None, days=35, app_key="app", env_key="env",
             blocked[k] += int(f.get("num_connections") or 1)
     if not have_draft:
         notes.append("The PCE returned no draft policy decisions. Check the traffic in Draft View.")
+    elif undecided:
+        notes.append("The PCE returned no draft policy decision for {} flows, so they were not checked. "
+                     "Run the verify command again later, or check them in Draft View.".format(undecided))
     not_full = [w for w in wl_rows if w["managed"] and w["enforcement"] != "Full"]
     if wl_rows and not any(w["managed"] for w in wl_rows):
         notes.append("Every workload in the scope is unmanaged, so none can move to Full Enforcement.")
@@ -1119,6 +1341,10 @@ def verify(client, app, env=None, days=35, app_key="app", env_key="env",
         "workloads": wl_rows,
         "not_full_count": len(not_full),
         "draft_available": have_draft,
+        # True only if every flow got a draft decision and no query hit its limit
+        "complete": have_draft and not undecided and not truncated,
+        "undecided_count": undecided,
+        "truncated": truncated,
         "would_block": [{"src": k[0], "dst": k[1], "service": k[2], "draft_decision": k[3],
                          "connections": v} for k, v in sorted(blocked.items(), key=lambda kv: -kv[1])],
         "flow_count": len(seen),
@@ -1127,23 +1353,145 @@ def verify(client, app, env=None, days=35, app_key="app", env_key="env",
 
 
 # ----------------------------------------------------------- apply
-def _ensure_ruleset(client, rs_plan, log):
-    rs_href = rs_plan.get("existing_href")
-    if rs_href:
-        return rs_href
-    rs = _find_ruleset(client, rs_plan["name"])
-    if rs:
-        want = [a["label"]["href"] for a in (rs_plan.get("scopes") or [[]])[0] if "label" in a]
-        if not _scope_matches(rs, want):
-            raise PCEError("The policy '{}' was created after the plan was made, and its scope is {}. "
+def _planned_scope(rs_plan):
+    return [a["label"]["href"] for a in (rs_plan.get("scopes") or [[]])[0] if "label" in a]
+
+
+def _check_existing_ruleset(client, rs_plan):
+    """The policy as it is now, or None if it does not exist yet. Nothing is written.
+
+    Raises PCEError if the policy now has another scope than the plan, because the plan's rules
+    would then apply to workloads nobody reviewed them for.
+    """
+    href = rs_plan.get("existing_href")
+    if href:
+        rs = client.get(href)
+        if _pending_delete(rs):
+            raise PCEError("The policy '{}' is deleted in the draft. Revert the deletion in Draft View, then make "
+                           "the plan again.".format(rs_plan["name"]))
+        if rs.get("name") != rs_plan["name"]:
+            raise PCEError("The policy {} is now named '{}', not '{}'. Make the plan again."
+                           .format(href, rs.get("name"), rs_plan["name"]))
+        if not _scope_matches(rs, _planned_scope(rs_plan)):
+            raise PCEError("The scope of the policy '{}' changed after the plan was made. It is now {}. "
                            "Make the plan again.".format(rs_plan["name"], _scope_text(rs, client)))
-        log("Using the existing draft policy: " + rs["href"])
-        return rs["href"]
+        return rs
+    rs = _find_ruleset(client, rs_plan["name"])
+    if rs and _pending_delete(rs):
+        raise PCEError("The policy '{}' is deleted in the draft. Revert the deletion in Draft View, then make "
+                       "the plan again.".format(rs_plan["name"]))
+    if rs and not _scope_matches(rs, _planned_scope(rs_plan)):
+        raise PCEError("The policy '{}' was created after the plan was made, and its scope is {}. "
+                       "Make the plan again.".format(rs_plan["name"], _scope_text(rs, client)))
+    return rs
+
+
+def _create_ruleset(client, rs_plan, log):
     created = client.post(client.org_path + "/sec_policy/draft/rule_sets", {
         "name": rs_plan["name"], "description": rs_plan.get("description", ""),
         "scopes": rs_plan["scopes"], "enabled": True})
-    log("Created draft policy {}: {}".format(rs_plan["name"], created["href"]))
+    if not isinstance(created, dict) or not isinstance(created.get("href"), str):
+        raise PCEError("The PCE did not return the new policy")
     return created["href"]
+
+
+def _check_plan_rules(plan, rulesets):
+    """Check every rule before anything is written, so a broken plan stops with nothing added."""
+    rules = plan.get("rules")
+    if not isinstance(rules, list):
+        raise PCEError("The plan has no list of rules")
+    ids = set()
+    for n, r in enumerate(rules, start=1):
+        where = "Rule {}".format(r.get("id", "#{}".format(n)) if isinstance(r, dict) else "#{}".format(n))
+        if not isinstance(r, dict) or not isinstance(r.get("body"), dict):
+            raise PCEError(where + " has no body")
+        if r.get("id") in ids:
+            raise PCEError(where + " appears twice")
+        ids.add(r.get("id"))
+        if r.get("type", "allow") != "allow":
+            raise PCEError("{} has type {}. Only allow rules can be added".format(where, r.get("type")))
+        if r.get("ruleset", "main") not in rulesets:
+            raise PCEError("{} refers to policy '{}', which is not in the plan".format(where, r.get("ruleset")))
+        b = r["body"]
+        for side in ("providers", "consumers"):
+            acts = b.get(side)
+            if not isinstance(acts, list) or not acts:
+                raise PCEError("{} has no {}".format(where, side))
+            for a in acts:
+                if not isinstance(a, dict) or not (
+                        a.get("actors") == "ams"
+                        or any(isinstance(a.get(k), dict) and isinstance(a[k].get("href"), str)
+                               for k in ("label", "ip_list", "workload", "label_group"))):
+                    raise PCEError("{} has an entry in {} that the tool does not understand: {}"
+                                   .format(where, side, json.dumps(a)[:100]))
+        for k in UNSUPPORTED_SETTINGS:
+            if k in b and b[k] is not False:
+                raise PCEError("{} has {}: {}. The tool adds rules only without {}, so nothing was added. Remove "
+                               "it from the plan, or add the rule in the PCE console".format(
+                                   where, k, json.dumps(b[k]), ", ".join(UNSUPPORTED_SETTINGS)))
+        for k in ("enabled", "unscoped_consumers"):
+            if k in b and not isinstance(b[k], bool):
+                raise PCEError("{} has {}: {}, which must be true or false".format(where, k, json.dumps(b[k])))
+        if "description" in b and not isinstance(b["description"], str):
+            raise PCEError(where + " has a description that is not text")
+        if "resolve_labels_as" in b:
+            rla = b["resolve_labels_as"]
+            if not isinstance(rla, dict) or set(rla) - {"providers", "consumers"} or not all(
+                    isinstance(rla.get(side), list) and rla[side]
+                    and all(x in ("workloads", "virtual_services") for x in rla[side])
+                    for side in ("providers", "consumers")):
+                raise PCEError("{} has a resolve_labels_as the tool does not understand: {}"
+                               .format(where, json.dumps(rla)[:100]))
+        svcs = b.get("ingress_services")
+        if not isinstance(svcs, list) or not svcs:
+            raise PCEError(where + " has no services")
+        for x in svcs:
+            if not isinstance(x, dict) or not (isinstance(x.get("href"), str) or isinstance(x.get("proto"), int)):
+                raise PCEError("{} has a service the tool does not understand: {}".format(where, json.dumps(x)[:100]))
+    for key, rsp in rulesets.items():
+        if not isinstance(rsp, dict) or not isinstance(rsp.get("name"), str) or not rsp.get("scopes"):
+            raise PCEError("The policy '{}' in the plan has no name or scope".format(key))
+
+
+_MARK = re.compile(r"^((?:\[(?:check|disabled)[^\]]*\] )*)")
+
+
+def apply_summary(rule):
+    """What the apply command shows for a rule: made again from the body it writes.
+
+    The plan JSON can be edited by hand, so the summary saved in it may no longer match the body.
+    Only the [check: ...] and [disabled: ...] marks are taken from the saved summary.
+    """
+    body = rule.get("body") or {}
+    marks = _MARK.match(rule.get("summary") or "").group(1)
+    if body.get("enabled") is False and "[disabled" not in marks:
+        marks += "[disabled] "
+    if body.get("enabled") is not False:
+        marks = re.sub(r"\[disabled[^\]]*\] ", "", marks)
+    return marks + rule_summary(body, rule.get("type", "allow"))
+
+
+def check_plan(plan):
+    """Check the plan file before anything is shown or written. Returns its policies."""
+    if not isinstance(plan, dict):
+        raise PCEError("The file is not a plan")
+    rulesets = plan.get("rulesets") or {"main": plan.get("ruleset")}  # plans from v0.2 and earlier
+    _check_plan_rules(plan, rulesets)
+    _prepare_rules(plan)
+    return rulesets
+
+
+def _prepare_rules(plan):
+    """The request body and the duplicate key of every rule, made before anything is written."""
+    out = []
+    for r in plan["rules"]:
+        try:
+            rule_type = r.get("type", "allow")
+            out.append((r, to_api_body(r["body"], "legacy", rule_type), _canon_rule(r["body"], rule_type)))
+        except Exception as e:  # noqa: BLE001  a rule that cannot be turned into a request stops apply
+            raise PCEError("Rule {} cannot be turned into a request for the PCE: {}: {}"
+                           .format(r.get("id"), type(e).__name__, e))
+    return out
 
 
 class ApplyStopped(PCEError):
@@ -1159,52 +1507,74 @@ def apply_plan(client, plan, log=print):
     if int(plan.get("org_id", client.org_id)) != client.org_id:
         raise PCEError("The plan is for org {} but you are connected to org {}"
                        .format(plan.get("org_id"), client.org_id))
-    rulesets = plan.get("rulesets") or {"main": plan["ruleset"]}  # plans from v0.2 and earlier
-    for r in plan.get("rules", []):
-        if r.get("type", "allow") != "allow":
-            raise PCEError("Rule {} has type {}. Only allow rules can be added".format(r.get("id"), r.get("type")))
-        if r.get("ruleset", "main") not in rulesets:
-            raise PCEError("Rule {} refers to policy '{}', which is not in the plan"
-                           .format(r.get("id"), r.get("ruleset")))
+    rulesets = check_plan(plan)
+    prepared = _prepare_rules(plan)
 
     if detect_rule_schema(client) == "new":
         raise PCEError("Existing rules use sources and destinations instead of consumers and providers. "
                        "This PCE uses a rule format the tool does not support yet. Nothing was added.")
-    schema = "legacy"
+    # check every policy the rules go into before the first write
+    hrefs, have = {}, {}
+    for rs_key in dict.fromkeys(r.get("ruleset", "main") for r in plan["rules"]):
+        rs = _check_existing_ruleset(client, rulesets[rs_key])
+        if rs:
+            hrefs[rs_key] = rs["href"]
+            have[rs_key] = {_canon_rule(x, t): x.get("href") for x, t in _existing_rules(client, rs, [])}
 
-    hrefs = {}
-    have = {}
     results = []
     skipped = 0
-    for r in plan.get("rules", []):
-        rs_key = r.get("ruleset", "main")
-        try:
+    r, posting = None, None
+    try:
+        for r, body, canon in prepared:
+            rs_key = r.get("ruleset", "main")
             if rs_key not in hrefs:
-                hrefs[rs_key] = _ensure_ruleset(client, rulesets[rs_key], log)
-                have[rs_key] = _existing_canon(client, client.get(hrefs[rs_key]), [])
+                posting = "policy"
+                hrefs[rs_key] = _create_ruleset(client, rulesets[rs_key], log)
+                posting = None
+                have[rs_key] = {}
+                log("Created draft policy {}: {}".format(rulesets[rs_key]["name"], hrefs[rs_key]))
             rule_type = r.get("type", "allow")
-            canon = _canon_rule(r["body"], rule_type)
             if canon in have[rs_key]:
-                log("  skipped {} [{}]: already in the draft".format(r["id"], rulesets[rs_key]["name"]))
                 skipped += 1
+                results.append({"id": r["id"], "ruleset": rs_key, "ruleset_href": hrefs[rs_key],
+                                "type": rule_type, "href": have[rs_key][canon], "status": "already in the draft"})
+                log("  skipped {} [{}]: already in the draft".format(r["id"], rulesets[rs_key]["name"]))
                 continue
-            body = to_api_body(r["body"], schema, rule_type)
+            posting = "rule"
             created = client.post(hrefs[rs_key] + "/sec_rules", body)
-        except (PCEError, OSError) as e:
-            raise ApplyStopped(
-                "Stopped at rule {} after adding {} rules: {}\n"
-                "Rules added so far stay in the draft. Fix the cause and run the apply command again with the same plan: "
-                "rules already in the draft are skipped. To undo, revert the policies in Draft View."
-                .format(r.get("id"), len(results), e),
-                {"rulesets": hrefs, "rules": results, "stopped_at": r.get("id"), "error": str(e)})
-        have[rs_key].add(canon)
-        log("  added {} [{}]: {}  -> {}".format(r["id"], rulesets[rs_key]["name"],
-                                                  r.get("summary", ""), created.get("href")))
-        results.append({"id": r["id"], "ruleset": rs_key, "ruleset_href": hrefs[rs_key],
-                        "type": rule_type, "href": created.get("href")})
+            if not isinstance(created, dict) or not isinstance(created.get("href"), str):
+                raise PCEError("The PCE did not return the new rule")
+            posting = None
+            # record the rule before anything else, such as printing, can fail
+            have[rs_key][canon] = created["href"]
+            results.append({"id": r["id"], "ruleset": rs_key, "ruleset_href": hrefs[rs_key],
+                            "type": rule_type, "href": created["href"], "status": "added"})
+            log("  added {} [{}]: {}  -> {}".format(r["id"], rulesets[rs_key]["name"],
+                                                      apply_summary(r), created["href"]))
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001  any stop after a write is reported with what was added
+        # 4xx and 503 mean the PCE did not carry out the request. Without an answer, or with another 5xx
+        # such as a 504 from a gateway, it may have
+        status = e.status if isinstance(e, PCEError) else None
+        maybe = None if status and (400 <= status < 500 or status == 503) else posting
+        if maybe == "rule" and r is not None:
+            results.append({"id": r.get("id"), "ruleset": r.get("ruleset", "main"),
+                            "ruleset_href": hrefs.get(r.get("ruleset", "main")), "type": r.get("type", "allow"),
+                            "href": None, "status": "maybe added"})
+        added = len([x for x in results if x["status"] == "added"])
+        reason = "stopped by the user" if isinstance(e, KeyboardInterrupt) else str(e) or type(e).__name__
+        raise ApplyStopped(
+            "Stopped at rule {} after adding {} rules: {}\n{}"
+            "Rules added so far stay in the draft. Fix the cause and run the apply command again with the same plan: "
+            "rules already in the draft are skipped. To undo, revert the policies in Draft View."
+            .format((r or {}).get("id"), added, reason,
+                    "{} may have been added, because the PCE's answer did not arrive. Check the policy in "
+                    "Draft View.\n".format("Rule {}".format(r.get("id")) if maybe == "rule" else
+                                           "The policy '{}'".format(rulesets[rs_key]["name"]))
+                    if maybe and r is not None else ""),
+            {"rulesets": hrefs, "rules": results, "stopped_at": (r or {}).get("id"), "error": reason})
     if skipped:
         log("Skipped {} rules that are already in the draft.".format(skipped))
-    if not results:
+    if not any(x["status"] == "added" for x in results):
         log("No rules to add.")
     log("Done. The rules are in the draft policy. Review them on the PCE, then provision.")
     return {"rulesets": hrefs, "rules": results}

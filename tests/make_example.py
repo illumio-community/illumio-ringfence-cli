@@ -17,19 +17,18 @@ import test_illumio_rf as fixture  # noqa: E402
 
 EXAMPLE = os.path.join(HERE, "..", "examples", "plan-crm-prod.json")
 FIXED_TIME = "2026-01-01T00:00:00Z"
+FIXED_CLOCK = rf._dt.datetime(2026, 1, 1, tzinfo=rf._dt.timezone.utc)
 
 
 def build():
     """The plan that `plan --app CRM --env Prod --outbound observed -o plan-crm-prod.json` makes on the fake PCE."""
-    real = rf._now_iso
-    rf._now_iso = lambda: FIXED_TIME
+    real = rf._utcnow
+    rf._utcnow = lambda: FIXED_CLOCK
     try:
         c = fixture.FakePCE()
-        plan = rf.build_plan(c, "CRM", "Prod", direction="both", pce_url=c.base)
+        return rf.build_plan(c, "CRM", "Prod", direction="both", use_role=False, pce_url=c.base)
     finally:
-        rf._now_iso = real
-    plan["generated_at"] = FIXED_TIME
-    return plan
+        rf._utcnow = real
 
 
 def outputs(plan, path=EXAMPLE):

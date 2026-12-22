@@ -32,7 +32,7 @@ python -m unittest discover -s tests -v
 
 すべて通ると、最後の行に `OK` と表示されます。
 
-この架空のデータから作った計画は、examples フォルダの plan-crm-prod.md と plan-crm-prod.json にあります。`python tests/make_example.py` で作り直せます。ツールを変えて計画が変わると単体テストが失敗するので、そのときは作り直してください。
+この架空のデータから `plan --app CRM --env Prod --outbound observed` が作る計画は、examples フォルダの plan-crm-prod.md と plan-crm-prod.json にあります。`python tests/make_example.py` で作り直せます。ツールを変えて計画が変わると単体テストが失敗するので、そのときは作り直してください。
 
 ### 架空の PCE
 
@@ -112,8 +112,8 @@ python -m unittest discover -s tests -v
 | ルール | ポリシー | 送信元 | 宛先 | サービス | もとにした通信 |
 |---|---|---|---|---|---|
 | 1 | CRM \| Prod | All Workloads | All Workloads | All Services | 1、10、12、13 |
-| 2 | CRM \| Prod | app=Backup, env=Prod | role=DB | 5432/TCP。`[check: was blocked]` が付く | 24 |
-| 3 | CRM \| Prod | app=CRM, env=Dev | role=AP | 22/TCP | 4 |
+| 2 | CRM \| Prod | app=Backup, env=Prod | role=DB | 5432/TCP。`[check: no role label]` と `[check: was blocked]` が付く | 24 |
+| 3 | CRM \| Prod | app=CRM, env=Dev | role=AP | 22/TCP。`[check: no role label]` が付く | 4 |
 | 4 | CRM \| Prod | app=Monitor, env=Prod, role=Mon | role=AP | 9100/TCP、161/UDP | 20、22 |
 | 5 | CRM \| Prod | app=Monitor, env=Prod, role=Mon | role=DB | S-ICMP、161/UDP | 19、21 |
 | 6 | CRM \| Prod | app=Web, env=Prod, role=Web | role=AP | 443/TCP、8080-8083/TCP、8443/TCP | 2、3、14 から 16 |
@@ -125,7 +125,7 @@ python -m unittest discover -s tests -v
 | 12 | CRM \| Prod | IP リスト Partner-v6 | role=AP | 443/TCP | 29 |
 | 13 | CRM \| Prod | role=AP | IP リスト External | 53/TCP、53/UDP | 8、34、35 |
 | 14 | CRM \| Prod | role=AP | IP リスト Partner-v6 | 443/TCP | 37 |
-| 15 | Backup \| Prod | app=CRM, env=Prod, role=DB | All Workloads | 873/TCP | 33 |
+| 15 | Backup \| Prod | app=CRM, env=Prod, role=DB | All Workloads | 873/TCP。`[check: no role label]` が付く | 33 |
 | 16 | Web \| Prod | app=CRM, env=Prod, role=AP | role=Web | 443/TCP | 32 |
 | 17 | Web \| Prod | app=CRM, env=Prod, role=DB | role=Web | 443/TCP | 7 |
 
@@ -135,6 +135,7 @@ python -m unittest discover -s tests -v
 - ルール 5 には、mon01 の OS=Linux のラベルは入りません。
 - ルール 7 は、49152 以上のポート 51515/TCP だけのルールです。同じ相手の 443/TCP などはルール 6 に入り、51515/TCP は別のルールに分かれます。
 - ルール 9 は、ポートスキャンの可能性があるので無効のルールです。同じ IP リストの 10.200.0.10 は、別のルール 10 になります。
+- ルール 2、3、15 は、role ラベルの無い相手のルールなので、相手のアプリのすべての role を許可し、`[check: no role label]` が付きます。
 - ルール 15 から 17 は、宛先のアプリのポリシーに入るので、「Policies of other apps」の見出しの下に表示されます。
 - 通信 18 のポート 0 はルールにならず、件数だけが計画の注意に出ます。
 - 通信 23 の IGMP には使えるサービスが無いので、ルール 4 から外れ、そのことが計画の注意に出ます。
@@ -174,6 +175,18 @@ python -m unittest discover -s tests -v
 | 「Needs review」の表示 | Any のほかにどの IP リストにも含まれない IP アドレスを、接続の多い順に 1 行ずつ、FQDN があれば FQDN で表示する。49152 以上のポートだけの相手は数だけを表示する |
 | 送る通信のルール | 既定では作らない。`--outbound` に `none` と `observed` のほかの値を受け付けない |
 | 計画の保存 | JSON ファイルには `apply` コマンドが読む項目だけが入り、保存した JSON ファイルで `apply` ができる。.md のファイルには、ルールと「Needs review」の一覧がすべて入る。コマンドの出力には、接続の多い 20 の相手だけが出る |
+| 計画の安全 | IP リストは、リスト全体で許可するアドレスの数で選び、すべてのアドレスを含むリストは使わない。無効の既存ルールと有効のルールを同じとは扱わず、印を付ける。`--min-connections` は対象アプリの中の通信にもかかる。`--no-traffic-allow` では、ラベルのある相手も「Needs review」に載る。一覧を最後まで読めなければ止まる |
+| apply の事前の確認 | 計画の後にポリシーのスコープが変わったときや、計画のルールが壊れているときは、何も書き込まずに止まる。書き込んだ後に思わぬエラーが起きても、追加したルールの記録を残す |
+| verify の判定 | Draft での判定が無い通信があるときや、件数が上限に達したときは、移行してよいと表示しない。種類の違う ICMP の通信を 1 つにまとめない |
+| API キーの送り先 | `http://` の URL を拒む。設定した PCE のほかのホストやポートには送らず、リダイレクトに従わない |
+| 通信のクエリ | 時間切れやエラーのときも、作ったクエリを消す |
+| 相手に無いラベル | `--loc` では、loc ラベルの無い相手を「Needs review」に回す。`--role` では、role ラベルの無い相手のルールに `[check: no role label]` を付ける |
+| Draft のポリシーとルール | Draft で削除されたポリシーなら止まり、無効のポリシーなら注意を出し、Draft で削除されたルールは、すでにあるルールと数えない |
+| 対象アプリの中の通信 | `--intra observed` では、ブロックされていた通信とスキャンの可能性に、根拠と一緒に印を付ける。`--intra all` の All Services のルールは、スキャンとして無効にしない |
+| IP リストと FQDN | FQDN も持つ IP リストは、FQDN を持たないリストの後に選ぶ。FQDN だけの IP リストに載る宛先は、そのことを「Needs review」に書く。IP リストのスキャンの判定は IP アドレスごとのポート数で行い、同じポートを使った 2 つの IP アドレスはどちらも根拠に残る |
+| ルールにしない通信 | `--exclude-port` と `--min-connections` で外した通信、ポートの無い TCP と UDP の通信、スコープの外の通信の数を、計画の注意に出す。ポートの無い TCP と UDP はルールにしない |
+| apply の表示と記録 | ルールは、書き込む中身から作り直して表示する。Ctrl+C や壊れた応答も含め、どの理由で止まっても結果のファイルを残し、応答が失われたルールは `maybe added` と記録する。結果のファイルに書けるかを最初の書き込みの前に確かめ、2 回目の実行でも 1 回目のルールを残す。ほかの計画の結果のファイルは拒む。表示に失敗してもルールを記録し、504 は `maybe added` と扱う。`machine_auth` のような対応していない設定や壊れた値がどのルールにあっても、最初の書き込みの前に止まる |
+| ファイル | BOM 付きの計画ファイルと設定ファイルを読め、設定の値の `%` をそのまま使う。見本は README のコマンドが作るものと同じ |
 | 表示と設定 | 長いポートの一覧を短く表示する。プロトコルを名前で表示する。環境変数から設定を読む |
 
 ## 実際の PCE でのテスト
@@ -213,9 +226,9 @@ python tests/live_pce_test.py --app CRM --env Prod --bulk --large
 
 | テスト | 確かめること |
 |---|---|
-| 読み取るテスト | `check` コマンドで接続でき、設定が足りないときは分かるエラーで止まる。`plan` コマンドと `verify` コマンドが、すべてのオプションで動く。`apply` コマンドが、`yes` 以外の答え、無い計画ファイル、計画ではないファイル、ほかの PCE や Org の計画、deny のルールを含む計画を拒む。500 件を超える一覧を読める。プロキシを通して接続できる。`ILLUMIO_CA_BUNDLE` の CA で接続でき、関係の無い CA では証明書のエラーで止まる。illumio-rf が作った通信のクエリが、最後に PCE から消えている |
+| 読み取るテスト | `check` コマンドで接続でき、設定が足りないときは分かるエラーで止まる。`plan` コマンドと `verify` コマンドが、すべてのオプションで動く。`apply` コマンドが、`yes` 以外の答え、無い計画ファイル、計画ではないファイル、ほかの PCE や Org の計画、deny のルールを含む計画を拒む。500 件を超える一覧を読める。プロキシを通して接続できる。`ILLUMIO_CA_BUNDLE` の CA で接続でき、関係の無い CA では証明書のエラーで止まる。illumio-rf が作った通信のクエリが、最後に PCE から消えている。Draft のポリシーとルールの `update_type` の値を記録する |
 | `--write` | `apply` コマンドで追加したルールが Draft に入る。2 回目の `apply` コマンドと、作り直した計画では、何も足さない。`--force` と `--ruleset-name` が働く。スコープが 2 つあるポリシーでは止まる。illumio-rf が作るすべての種類のルールを PCE が受け付ける |
-| `--e2e` | 計画のルールを Draft に入れた後、`verify` コマンドの一覧に残る通信が、ポート 0、無効のルール、「Needs review」の通信だけになる |
+| `--e2e` | 計画のルールを Draft に入れた後、`verify` コマンドの一覧に残る通信が、ポート 0、無効のルール、「Needs review」の通信だけになる。あわせて、`verify` コマンドが通信を読み、上限に達さずに、すべての通信の Draft での判定を得ている |
 | `--bulk` | 500 件を超えるラベルの一覧を、すべて読める |
 | `--large` | 300 件のルールを `apply` コマンドで追加でき、2 回目では何も足さない |
 
@@ -224,7 +237,7 @@ python tests/live_pce_test.py --app CRM --env Prod --bulk --large
 | テスト | 作るもの | 終わったとき |
 |---|---|---|
 | `--write` | ラベル app=RF-TEST-APP、app=RF-TEST-APP-B、env=RF-TEST。管理外のワークロード rf-test-wl1。IP リスト RF-TEST IPL。名前が RF-TEST で始まる Draft のポリシー | すべて削除します |
-| `--e2e` | 対象アプリのポリシーと、通信の相手のアプリのポリシーに、計画のルール | 追加したルールを削除します。変更されたポリシーが Draft に残るので、Draft View で Revert してください |
+| `--e2e` | 対象アプリのポリシーと、通信の相手のアプリのポリシーに、計画のルール | その実行で PCE が作ったと答えたルールだけを削除します。変更されたポリシーが Draft に残るので、Draft View で Revert してください |
 | `--bulk` | ラベル app=RF-TEST-BULK-0001 から 510 個。ラベルは Draft に入らず、作るとすぐ PCE に表示されます。作って削除するまでに 3 分ほどかかります | すべて削除します |
 | `--large` | ラベル app=RF-TEST-APP-LARGE と同じ名前のポリシー、300 件のルール | すべて削除します |
 

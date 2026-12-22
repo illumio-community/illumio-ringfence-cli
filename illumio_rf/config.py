@@ -27,8 +27,12 @@ def load_config(path=None):
     candidates = [path] if path else ["illumio.ini", os.path.expanduser("~/.illumio-rf.ini")]
     for p in candidates:
         if p and os.path.exists(p):
-            cp = configparser.ConfigParser()
-            cp.read(p, encoding="utf-8")
+            # interpolation=None: a % in a value, such as in a secret, is kept as it is
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(p, encoding="utf-8-sig")
+            except (configparser.Error, UnicodeDecodeError) as e:
+                raise SystemExit("Cannot read the config file {}: {}".format(p, e))
             if cp.has_section("pce"):
                 cfg.update({k: v for k, v in cp.items("pce") if v != ""})
             if cp.has_section("labels"):
@@ -52,6 +56,8 @@ def load_config(path=None):
         raise SystemExit("Missing settings: {}. Set them in illumio.ini or in the environment variables {}"
                          .format(", ".join(missing), ", ".join("ILLUMIO_PCE_URL or ILLUMIO_PCE" if k == "url" else ENV_MAP[k]
                                    for k in missing)))
-    if not cfg["url"].startswith(("https://", "http://")):
+    if cfg["url"].lower().startswith("http://"):
+        raise SystemExit("The PCE URL must start with https://. The API key is not sent over plain HTTP.")
+    if not cfg["url"].lower().startswith("https://"):
         cfg["url"] = "https://" + cfg["url"]
     return cfg

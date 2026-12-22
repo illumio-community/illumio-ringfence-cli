@@ -92,6 +92,10 @@ def guarded(base):
             if method == "POST" and st < 300 and path.endswith("/rule_sets") and name in STATE["e2e_new_names"]:
                 STATE["e2e_rulesets"].add(json.loads(text)["href"])
                 STATE["e2e_rules"].append(json.loads(text)["href"])
+            elif method == "POST" and st < 300 and path.endswith("/sec_rules") \
+                    and path[:-len("/sec_rules")] in STATE["e2e_rulesets"]:
+                # only what this run saw the PCE create is deleted later, never an href read from a file
+                STATE["e2e_rules"].insert(0, json.loads(text)["href"])
             elif method == "POST" and st < 300 and path.endswith(("/labels", "/workloads", "/rule_sets",
                                                                  "/ip_lists")):
                 STATE["created"].append(json.loads(text)["href"])
@@ -419,6 +423,19 @@ def readonly(R, c):
         R.case("verify-loc", ["verify", "--loc", loc] + scope,
                lambda rc, o, e: [] if rc == 0 and "loc=" + loc in o else ["loc not in the scope line"])
 
+    # what the PCE returns for draft changes, read only. The tool treats update_type delete as already gone
+    kinds = collections.Counter()
+    for rs in c.rule_sets("draft"):
+        kinds["policy " + str(rs.get("update_type"))] += 1
+        for r in (rs.get("rules") or []) + (rs.get("deny_rules") or []):
+            kinds["rule " + str(r.get("update_type"))] += 1
+    print("\n[draft-update-types] {}".format(dict(kinds)))
+    R.results.append({"name": "draft-update-types", "argv": [], "status": "observed", "rc": 0, "seconds": 0,
+                      "requests": {}, "problems": [], "stderr": "",
+                      "stdout_tail": "update_type of draft policies and rules: {}. If a policy or rule was "
+                                     "deleted in Draft View and not provisioned, 'delete' should appear here."
+                                     .format(dict(kinds))})
+
     # apply without writing
     base_path = os.path.join(OUT, "plan-default.json")
     R.case("apply-answer-no", ["apply", base_path], lambda rc, o, e: [] if "Cancelled" in o else ["not cancelled"],
@@ -491,6 +508,8 @@ def write_part(R, c, out):
     R.case("w-apply-no", ["apply", wplan], lambda rc, o, e: [] if "Cancelled" in o else ["not cancelled"],
            answer="no")
     r1 = os.path.join(OUT, "w-result1.json")
+    if os.path.exists(r1):
+        os.remove(r1)  # a result file left from an earlier run would be merged into this one
 
     def first(rc, o, e):
         if rc != 0:
@@ -623,6 +642,8 @@ def edge_part(R, c, app, env):
                                   for x in rs.get("rules") or []]
         first.stored = stored
         return probs
+    if os.path.exists(res):
+        os.remove(res)
     rec = R.case("w-edge-apply", ["apply", path, "--yes", "--result", res], first)
     rec["stored"] = getattr(first, "stored", None)
     R.case("w-edge-apply-again", ["apply", path, "--yes"],
@@ -664,13 +685,13 @@ def e2e(R, c, out):
         out["e2e_aborted"] = True
         return
     res_path = os.path.join(OUT, "e2e-result.json")
+    if os.path.exists(res_path):
+        os.remove(res_path)  # never read a result left from an earlier run
     try:
         R.case("e2e-apply", ["apply", path, "--yes", "--result", res_path],
                lambda rc, o, e: [] if rc == 0 else ["rc={} {}".format(rc, e.strip()[-300:])])
         if os.path.exists(res_path):
-            res = load(res_path)
-            STATE["e2e_rules"][:0] = [r["href"] for r in res["rules"] if r.get("href")]
-            out["e2e_added"] = len(res["rules"])
+            out["e2e_added"] = len([x for x in load(res_path)["rules"] if x.get("status") == "added"])
 
         # what may still be blocked: port 0, and peers whose rules were added disabled
         disabled = [r for r in plan["rules"] if r["body"].get("enabled") is False]
@@ -703,8 +724,20 @@ def e2e(R, c, out):
                                  "reasons": dict(reasons), "unexpected": unexpected[:60]}
             print("  would_block before {} after {} ({})".format(
                 out["e2e_verify"]["before"], len(left), dict(reasons)))
-            return ["{} flows still blocked that the plan should allow, e.g. {}".format(
+            probs = ["{} flows still blocked that the plan should allow, e.g. {}".format(
                 len(unexpected), unexpected[:3])] if unexpected else []
+            # an empty would_block proves nothing unless every flow was checked
+            out["e2e_verify"].update(complete=d.get("complete"), undecided=d.get("undecided_count"),
+                                     truncated=d.get("truncated"))
+            if not d["flow_count"]:
+                probs.append("verify read no flows, so nothing was checked")
+            if d.get("undecided_count"):
+                probs.append("{} flows have no draft policy decision".format(d["undecided_count"]))
+            if d.get("truncated"):
+                probs.append("the traffic search hit the limit, so not every flow was checked")
+            if d.get("complete") is not True and not (d.get("undecided_count") or d.get("truncated")):
+                probs.append("verify did not report that every flow was checked")
+            return probs
         R.case("e2e-verify-after", ["verify", "--json"] + scope, after_chk)
     finally:
         e2e_cleanup(c, out)

@@ -4,6 +4,12 @@ __pycache__/
 plan*.json
 plan*.md
 result*.json
+# the report next to a plan holds hostnames and IP addresses of the real environment
+*.md
+!README.md
+!README.ja.md
+!CONTRIBUTING.md
+!docs/*.md
 *.csv
 *.json
 live-test-out/

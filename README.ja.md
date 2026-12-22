@@ -17,6 +17,7 @@ illumio-rf は、SaaS の Illumio PCE 上のアプリケーションをリング
   - [手順 3：verify コマンドで Full Enforcement に切り替えてよいか確かめる](#手順-3verify-コマンドで-full-enforcement-に切り替えてよいか確かめる)
 - [例](#例)
 - [詳しい説明](#詳しい説明)
+- [貢献について](#貢献について)
 - [ライセンス](#ライセンス)
 
 ## このツールのリングフェンス
@@ -127,6 +128,10 @@ python -m illumio_rf verify --app CRM --env Prod
 - `apply` コマンドと `verify` コマンドの動きとオプション
 - テストの方法
 - 動作を確認した環境
+
+## 貢献について
+
+変更を提案する前に [CONTRIBUTING.md](CONTRIBUTING.md) を読んでください。このツールはコミュニティのプロジェクトです。
 
 ## ライセンス
 

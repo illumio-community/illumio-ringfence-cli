@@ -347,8 +347,9 @@ class TestRingfencePlan(unittest.TestCase):
         got = [(plan["rulesets"][r["ruleset"]]["name"], r["summary"]) for r in plan["rules"]]
         self.assertEqual(got, [
             ("CRM | Prod", "[allow] All Workloads -> All Workloads : All Services (intra-scope)"),
-            ("CRM | Prod", "[check: was blocked] [allow] app=Backup AND env=Prod -> role=DB : 5432/TCP (extra-scope)"),
-            ("CRM | Prod", "[allow] app=CRM AND env=Dev -> role=AP : 22/TCP (extra-scope)"),
+            ("CRM | Prod", "[check: no role label] [check: was blocked] [allow] app=Backup AND env=Prod -> role=DB : "
+                           "5432/TCP (extra-scope)"),
+            ("CRM | Prod", "[check: no role label] [allow] app=CRM AND env=Dev -> role=AP : 22/TCP (extra-scope)"),
             ("CRM | Prod", "[allow] app=Monitor AND env=Prod AND role=Mon -> role=AP : 9100/TCP, 161/UDP (extra-scope)"),
             ("CRM | Prod", "[allow] app=Monitor AND env=Prod AND role=Mon -> role=DB : S-ICMP, 161/UDP (extra-scope)"),
             ("CRM | Prod", "[allow] app=Web AND env=Prod AND role=Web -> role=AP : "
@@ -363,7 +364,8 @@ class TestRingfencePlan(unittest.TestCase):
             ("CRM | Prod", "[allow] IP list:Partner-v6 -> role=AP : 443/TCP (extra-scope)"),
             ("CRM | Prod", "[allow] role=AP -> IP list:External : 53/TCP, 53/UDP (intra-scope)"),
             ("CRM | Prod", "[allow] role=AP -> IP list:Partner-v6 : 443/TCP (intra-scope)"),
-            ("Backup | Prod", "[allow] app=CRM AND env=Prod AND role=DB -> All Workloads : 873/TCP (extra-scope)"),
+            ("Backup | Prod", "[check: no role label] [allow] app=CRM AND env=Prod AND role=DB -> All Workloads : "
+                              "873/TCP (extra-scope)"),
             ("Web | Prod", "[allow] app=CRM AND env=Prod AND role=AP -> role=Web : 443/TCP (extra-scope)"),
             ("Web | Prod", "[allow] app=CRM AND env=Prod AND role=DB -> role=Web : 443/TCP (extra-scope)"),
         ])
@@ -433,7 +435,8 @@ class TestRingfencePlan(unittest.TestCase):
         self.assertEqual(len(first["rules"]), len(plan["rules"]))
         c.calls.clear()
         second = rf.apply_plan(c, plan, log=lambda *a: None)
-        self.assertEqual(second["rules"], [])
+        self.assertEqual([x for x in second["rules"] if x["status"] == "added"], [])
+        self.assertTrue(all(x["href"] for x in second["rules"]))
         self.assertFalse([p for m, p, b in c.calls if m == "POST"])
 
     def test_existing_scope_ruleset_reused(self):
@@ -497,6 +500,51 @@ class TestVerify(unittest.TestCase):
         self.assertEqual([m for m, p, b in c.calls if m not in ("GET", "POST", "DELETE")], [])
 
 
+class TestCredentialsStayWithThePCE(unittest.TestCase):
+    def test_http_url_is_refused(self):
+        with self.assertRaises(rf.PCEError):
+            PCEClient("http://pce.example.com:8443", 1, "k", "s")
+        from illumio_rf import config
+        env = {"ILLUMIO_PCE": "http://pce.example.com", "ILLUMIO_ORG_ID": "1",
+               "ILLUMIO_API_KEY": "k", "ILLUMIO_API_SECRET": "s"}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            with self.assertRaises(SystemExit):
+                config.load_config(None)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_other_hosts_get_no_request(self):
+        c = PCEClient("pce.example.com:8443", 1, "k", "s")
+        sent = []
+        c._opener.open = lambda req, timeout=None: sent.append(req.full_url)
+        for href in ("https://evil.example.com/api/v2/orgs/1/labels", "http://pce.example.com:8443/api/v2/x",
+                     "https://pce.example.com:9443/api/v2/x", "//evil.example.com/x"):
+            with self.assertRaises(rf.PCEError, msg=href):
+                c.get(href)
+        self.assertEqual(sent, [])
+
+    def test_apply_does_not_follow_a_policy_href_to_another_host(self):
+        c = FakePCE()
+        plan = rf.build_plan(FakePCE(existing_rule_sets=[{
+            "name": "CRM | Prod", "href": "/orgs/1/sec_policy/draft/rule_sets/50",
+            "scopes": [[{"label": {"href": H["app_crm"]}}, {"label": {"href": H["env_prod"]}}]], "rules": []}]),
+            "CRM", "Prod")
+        plan["rulesets"][plan["main_ruleset"]]["existing_href"] = "https://evil.example.com/orgs/1/x"
+        with self.assertRaises(rf.PCEError):
+            rf.apply_plan(c, plan, log=lambda *a: None)
+        self.assertFalse([u for m, u, b in c.calls if "evil" in u])
+
+    def test_redirects_are_not_followed(self):
+        from illumio_rf.client import _NoRedirect
+        self.assertIsNone(_NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example.com/"))
+
+
 class TestTLSError(unittest.TestCase):
     def test_certificate_error_stops_without_retry(self):
         import ssl
@@ -508,15 +556,11 @@ class TestTLSError(unittest.TestCase):
         def fake_urlopen(*a, **k):
             calls.append(1)
             raise urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed"))
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
-        try:
-            c = PCEClient("pce.example.com:8443", 1, "k", "s")
-            c.network_waits = (0,)
-            with self.assertRaises(PCEError) as cm:
-                c.get("/orgs/1/labels")
-        finally:
-            urllib.request.urlopen = orig
+        c = PCEClient("pce.example.com:8443", 1, "k", "s")
+        c.network_waits = (0,)
+        c._opener.open = fake_urlopen
+        with self.assertRaises(PCEError) as cm:
+            c.get("/orgs/1/labels")
         self.assertEqual(len(calls), 1)
         self.assertIn("ILLUMIO_CA_BUNDLE", str(cm.exception))
 
@@ -566,7 +610,7 @@ class TestMisc(unittest.TestCase):
             if m == "POST" and u.endswith("/sec_rules"):
                 n["posts"] += 1
                 if n["posts"] == 3:
-                    return 500, {}, "boom"
+                    return 400, {}, "boom"
             return orig(m, u, b, h)
         c._send = send
         with self.assertRaises(rf.ApplyStopped) as cm:
@@ -587,7 +631,7 @@ class TestPCEBehaviour(unittest.TestCase):
     """Behaviour of the PCE API that the tool depends on."""
 
     def test_total_count_is_unfiltered_no_false_warning(self):
-        # X-Total-Count is the unfiltered total. Warn only when max_results is reached
+        # X-Total-Count is the unfiltered total. Stop only when max_results is reached
         import io
         import contextlib
         c = FakePCE()
@@ -597,9 +641,8 @@ class TestPCEBehaviour(unittest.TestCase):
             c.labels(key="role")
         self.assertEqual(buf.getvalue(), "")
         c._send = lambda m, u, b=None, h=None: (200, {"X-Total-Count": "86"}, json.dumps([L["role_db"]] * 2))
-        with contextlib.redirect_stderr(buf):
+        with self.assertRaises(rf.PCEError):
             c.get_collection("/orgs/1/labels", max_results=2)
-        self.assertIn("[warning]", buf.getvalue())
 
     def test_verify_notes_flow_limit(self):
         res = rf.verify(FakePCE(), "CRM", "Prod", max_results=1)
@@ -754,16 +797,27 @@ class TestPCEBehaviour(unittest.TestCase):
         self.assertEqual(len(c.workloads()), 650)
         self.assertTrue(all(m == "GET" for m, _, _ in seen))
 
-    def test_large_collection_async_failure_warns(self):
-        import io
-        import contextlib
+    def test_large_collection_async_failure_stops(self):
         c = FakePCE()
         items = [{"href": "/orgs/1/labels/{}".format(i)} for i in range(500)]
         c._send = lambda m, u, b=None, h=None: (200, {}, json.dumps(items))
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            got = c.get_collection("/orgs/1/labels")
-        self.assertEqual(len(got), 500)
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(rf.PCEError) as cm:
+            c.get_collection("/orgs/1/labels")
+        self.assertIn("could not be read", str(cm.exception))
         self.assertIn("async job", err.getvalue())
+
+    def test_plan_stops_when_ip_lists_are_incomplete(self):
+        c = FakePCE()
+        orig = c._send
+
+        def send(m, u, b=None, h=None):
+            if m == "GET" and "/ip_lists" in u:
+                return 200, {}, json.dumps(IP_LISTS + [{"href": "/x/{}".format(i), "name": "L{}".format(i),
+                                                        "ip_ranges": []} for i in range(500)])
+            return orig(m, u, b, h)
+        c._send = send
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(rf.PCEError):
+            rf.build_plan(c, "CRM", "Prod")
 
     def test_write_guard_allows_deleting_only_traffic_queries(self):
         from illumio_rf.client import check_write_allowed, WriteBlockedError
@@ -1075,9 +1129,6 @@ class TestPrintPlan(unittest.TestCase):
         self.assertEqual(rf.svc_str({"proto": 132}), "protocol 132")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestProtocolsWithoutPorts(unittest.TestCase):
     def test_icmp_with_port_0_is_shown_as_icmp(self):
@@ -1227,6 +1278,19 @@ class TestExample(unittest.TestCase):
             self.assertEqual(fh.read(), report, "run python tests/make_example.py")
 
 
+    def test_every_date_comes_from_one_clock(self):
+        real = rf._utcnow
+        rf._utcnow = lambda: rf._dt.datetime(2030, 6, 1, tzinfo=rf._dt.timezone.utc)
+        try:
+            plan = rf.build_plan(FakePCE(), "CRM", "Prod", direction="both")
+        finally:
+            rf._utcnow = real
+        text = json.dumps(plan)
+        self.assertEqual(plan["generated_at"], "2030-06-01T00:00:00Z")
+        self.assertIn("2030-06-01", plan["rules"][0]["body"]["description"])
+        self.assertNotIn(real().strftime("%Y-%m-%d"), text)
+
+
 def cli_report_path(path):
     from illumio_rf import cli
     return cli.report_path(path)
@@ -1283,8 +1347,9 @@ class TestMaintainerSafeguards(unittest.TestCase):
         c._send = orig
         c.calls.clear()
         second = rf.apply_plan(c, plan, log=lambda *a: None)
-        self.assertEqual(len(second["rules"]), len(plan["rules"]) - 2)
-        self.assertEqual([x["id"] for x in second["rules"]], [r["id"] for r in plan["rules"][2:]])
+        added = [x for x in second["rules"] if x["status"] == "added"]
+        self.assertEqual(len(added), len(plan["rules"]) - 2)
+        self.assertEqual([x["id"] for x in added], [r["id"] for r in plan["rules"][2:]])
         created = [b["name"] for m, p, b in c.calls if m == "POST" and p.endswith("/rule_sets")]
         self.assertNotIn("CRM | Prod", created, "the policy made by the first run is reused")
         names = [rs["name"] for rs in c.draft_rule_sets]
@@ -1354,3 +1419,533 @@ class TestOutboundOption(unittest.TestCase):
         self.assertEqual(self.parse("--outbound", "observed").outbound, "observed")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.parse("--outbound", "all")
+
+
+
+class TestReviewFindings(unittest.TestCase):
+    """Cases from an outside review of the code."""
+
+    def _crm_policy(self, scopes):
+        return {"name": "CRM | Prod", "href": "/orgs/1/sec_policy/draft/rule_sets/50", "scopes": scopes,
+                "rules": []}
+
+    def test_apply_stops_if_the_policy_scope_changed(self):
+        prod = [[{"label": {"href": H["app_crm"]}}, {"label": {"href": H["env_prod"]}}]]
+        c = FakePCE(existing_rule_sets=[self._crm_policy(prod)])
+        plan = rf.build_plan(c, "CRM", "Prod")
+        self.assertTrue(plan["rulesets"][plan["main_ruleset"]]["existing_href"])
+        c.draft_rule_sets[0]["scopes"] = prod + [[{"label": {"href": H["app_crm"]}},
+                                                  {"label": {"href": H["env_dev"]}}]]
+        c.calls.clear()
+        with self.assertRaises(rf.PCEError) as cm:
+            rf.apply_plan(c, plan, log=lambda *a: None)
+        self.assertNotIsInstance(cm.exception, rf.ApplyStopped)
+        self.assertIn("scope", str(cm.exception))
+        self.assertFalse([m for m, p, b in c.calls if m != "GET"], "nothing is written")
+
+    def test_a_broken_rule_stops_apply_before_any_write(self):
+        c = FakePCE()
+        plan = rf.build_plan(c, "CRM", "Prod")
+        del plan["rules"][1]["body"]["providers"]
+        c.calls.clear()
+        with self.assertRaises(rf.PCEError) as cm:
+            rf.apply_plan(c, plan, log=lambda *a: None)
+        self.assertIn("providers", str(cm.exception))
+        self.assertFalse([m for m, p, b in c.calls if m != "GET"])
+
+    def test_an_unexpected_error_after_a_write_keeps_the_partial_result(self):
+        c = FakePCE()
+        plan = rf.build_plan(c, "CRM", "Prod")
+        orig, n = c._send, {"posts": 0}
+
+        def send(m, u, b=None, h=None):
+            if m == "POST" and u.endswith("/sec_rules"):
+                n["posts"] += 1
+                if n["posts"] == 2:
+                    return 201, {}, "not json"
+            return orig(m, u, b, h)
+        c._send = send
+        with self.assertRaises(rf.ApplyStopped) as cm:
+            rf.apply_plan(c, plan, log=lambda *a: None)
+        self.assertEqual([x["status"] for x in cm.exception.partial["rules"]], ["added", "maybe added"])
+
+    def test_verify_with_undecided_flows_is_not_ready(self):
+        flows = [flow(ep(WEB), ep(CRM2), 8443, draft="allowed"), flow(ep(WEB), ep(CRM2), 9443)]
+        res = rf.verify(FakePCE(flows=flows), "CRM", "Prod")
+        self.assertEqual(res["would_block"], [])
+        self.assertEqual(res["undecided_count"], 1)
+        self.assertFalse(res["complete"])
+        self.assertTrue(any("no draft policy decision for 1 flows" in n for n in res["notes"]))
+
+    def test_verify_cut_at_the_limit_is_not_ready(self):
+        flows = [flow(ep(WEB), ep(CRM2), p, draft="allowed") for p in (8443, 9443)]
+        res = rf.verify(FakePCE(flows=flows), "CRM", "Prod", max_results=1)
+        self.assertTrue(res["truncated"])
+        self.assertFalse(res["complete"])
+
+    def test_verify_cli_does_not_say_ready_when_incomplete(self):
+        from illumio_rf import cli
+        c = FakePCE(flows=[flow(ep(WEB), ep(CRM2), 8443, draft="allowed"), flow(ep(WEB), ep(CRM2), 9443)])
+        real = cli._client
+        def fake_client(args):
+            for k in ("app_key", "env_key", "role_key", "loc_key"):
+                setattr(args, k, k[:-4])
+            return c, {"url": c.base}
+        cli._client = fake_client
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                cli.main(["verify", "--app", "CRM", "--env", "Prod"])
+        finally:
+            cli._client = real
+        self.assertNotIn("the workloads can move to Full Enforcement.\n", out.getvalue())
+        self.assertNotIn("allows all", out.getvalue())
+        self.assertIn("Not every flow could be checked", out.getvalue())
+
+    def test_verify_keeps_a_blocked_icmp_type_next_to_an_allowed_one(self):
+        echo = flow(ep(WEB), ep(CRM2), None, proto=1, draft="allowed")
+        other = flow(ep(WEB), ep(CRM2), None, proto=1, draft="blocked_by_boundary")
+        other["icmp_type"] = 3
+        res = rf.verify(FakePCE(flows=[echo, other]), "CRM", "Prod")
+        self.assertEqual(len(res["would_block"]), 1)
+
+    def test_ip_list_is_chosen_by_everything_it_allows(self):
+        lists = [{"href": "/l/a", "name": "A", "ip_ranges": [{"from_ip": "192.0.2.0/24"}]},
+                 {"href": "/l/b", "name": "B", "ip_ranges": [{"from_ip": "192.0.2.10/32"},
+                                                              {"from_ip": "10.0.0.0/8"}]}]
+        self.assertEqual(rf.IPListMatcher(lists).match("192.0.2.10")["name"], "A")
+
+    def test_ip_list_with_exclusions_counts_what_is_left(self):
+        lists = [{"href": "/l/a", "name": "A", "ip_ranges": [{"from_ip": "192.0.2.0/24"}]},
+                 {"href": "/l/b", "name": "B", "ip_ranges": [{"from_ip": "10.0.0.0/16"},
+                                                              {"from_ip": "10.0.1.0/24", "exclusion": True}]}]
+        m = rf.IPListMatcher(lists)
+        self.assertEqual(m.match("10.0.0.5")["name"], "B")
+        self.assertIsNone(m.match("10.0.1.5"))
+
+    def test_lists_that_cover_everything_are_never_used(self):
+        halves = {"href": "/l/h", "name": "Halves", "ip_ranges": [{"from_ip": "0.0.0.0/1"},
+                                                                  {"from_ip": "128.0.0.0/1"}]}
+        v6 = {"href": "/l/6", "name": "All v6", "ip_ranges": [{"from_ip": "::/0"}, {"from_ip": "192.0.2.0/24"}]}
+        m = rf.IPListMatcher([halves, v6])
+        self.assertIsNone(m.match("192.0.2.10"))
+        self.assertIsNone(m.match("8.8.4.4"))
+
+    def test_a_disabled_rule_is_not_the_same_as_an_enabled_one(self):
+        body = {"providers": [{"actors": "ams"}], "consumers": [{"actors": "ams"}],
+                "ingress_services": [{"port": 443, "proto": 6}]}
+        self.assertNotEqual(rf._canon_rule(dict(body, enabled=False)), rf._canon_rule(body))
+        self.assertNotEqual(rf._canon_rule(dict(body, sec_connect=True)), rf._canon_rule(body))
+        self.assertNotEqual(rf._canon_rule(dict(body, resolve_labels_as={"providers": ["virtual_services"],
+                                                                         "consumers": ["workloads"]})),
+                            rf._canon_rule(body))
+        self.assertEqual(rf._canon_rule(dict(body, resolve_labels_as=rf._DEFAULT_RESOLVE)), rf._canon_rule(body))
+
+    def test_plan_marks_a_rule_that_matches_a_disabled_rule(self):
+        plan = rf.build_plan(FakePCE(), "CRM", "Prod")
+        intra = next(r for r in plan["rules"] if r["kind"] == "intra_scope")
+        existing = dict(intra["body"], enabled=False)
+        prod = [[{"label": {"href": H["app_crm"]}}, {"label": {"href": H["env_prod"]}}]]
+        rs = dict(self._crm_policy(prod), rules=[existing])
+        plan = rf.build_plan(FakePCE(existing_rule_sets=[rs]), "CRM", "Prod")
+        again = next(r for r in plan["rules"] if r["kind"] == "intra_scope")
+        self.assertTrue(again["summary"].startswith("[check: same as a disabled rule]"))
+        self.assertTrue(any("disabled rule" in n for n in plan["notes"]))
+
+    def test_no_traffic_allow_lists_every_peer(self):
+        plan = rf.build_plan(FakePCE(), "CRM", "Prod", allow_from_traffic=False)
+        peers = {m["peer"] for m in plan["manual_review"]}
+        self.assertIn("app=Web,env=Prod,role=Web", peers)
+        self.assertTrue(all(m.get("peer") for m in plan["manual_review"]))
+        from illumio_rf import cli
+        self.assertNotIn("| None |", cli.render_report(plan))
+
+    def test_min_connections_applies_inside_the_app(self):
+        flows = [flow(ep(CRM2), ep(CRM1), 5432, n=10), flow(ep(CRM2), ep(CRM1), 6379, n=1)]
+        plan = rf.build_plan(FakePCE(flows=flows), "CRM", "Prod", intra_mode="observed", min_connections=5)
+        intra = next(r for r in plan["rules"] if r["kind"] == "intra_scope")
+        ports = {x.get("port") for x in intra["body"]["ingress_services"]}
+        self.assertEqual(ports, {5432})
+
+    def test_traffic_query_is_deleted_after_a_timeout(self):
+        c = FakePCE()
+        orig = c._send
+
+        def send(m, u, b=None, h=None):
+            path = urllib.parse.urlsplit(u).path[len("/api/v2"):]
+            if m == "GET" and path in c.queries:
+                return 200, {}, json.dumps({"href": path, "status": "working"})
+            return orig(m, u, b, h)
+        c._send = send
+        with self.assertRaises(rf.PCEError):
+            c.traffic_query([[]], [[]], "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", timeout=0)
+        self.assertTrue([p for m, p, b in c.calls if m == "DELETE" and "/async_queries/" in p])
+
+    def test_traffic_query_is_deleted_when_reading_its_status_fails(self):
+        c = FakePCE()
+        orig = c._send
+
+        def send(m, u, b=None, h=None):
+            path = urllib.parse.urlsplit(u).path[len("/api/v2"):]
+            if m == "GET" and path in c.queries:
+                return 500, {}, "boom"
+            return orig(m, u, b, h)
+        c._send = send
+        c.retry_waits = ()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(rf.PCEError):
+            c.traffic_query([[]], [[]], "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+        self.assertTrue([p for m, p, b in c.calls if m == "DELETE" and "/async_queries/" in p])
+
+    def test_json_option_is_only_on_verify(self):
+        from illumio_rf import cli
+        self.assertTrue(cli.build_parser().parse_args(["verify", "--app", "X", "--json"]).json)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.build_parser().parse_args(["check", "--json"])
+
+
+class TestSecondReview(unittest.TestCase):
+    """Cases from a second review of the code, each first shown to fail on the code before the fix."""
+
+    def _cli(self, c, argv, answer="yes"):
+        import builtins
+        from illumio_rf import cli
+        real_client, real_input = cli._client, builtins.input
+
+        def fake_client(args):
+            for k in ("app_key", "env_key", "role_key", "loc_key"):
+                setattr(args, k, k[:-4])
+            return c, {"url": c.base}
+        cli._client = fake_client
+        builtins.input = lambda prompt="": answer
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    rc = cli.main(argv)
+                except SystemExit as e:
+                    rc = "exit: {}".format(e)
+        finally:
+            cli._client, builtins.input = real_client, real_input
+        return rc, out.getvalue(), err.getvalue()
+
+    def _plan_file(self, d, c, extra=()):
+        path = os.path.join(d, "plan.json")
+        self._cli(c, ["plan", "--app", "CRM", "--env", "Prod", "-o", path] + list(extra))
+        return path
+
+    # 1. what apply shows is what it writes
+    def test_apply_shows_the_body_it_writes_after_a_hand_edit(self):
+        c = FakePCE(flows=[flow(ep(WEB), ep(CRM2), 443)])
+        with tempfile.TemporaryDirectory() as d:
+            path = self._plan_file(d, c)
+            with open(path, encoding="utf-8") as fh:
+                plan = json.load(fh)
+            plan["rules"][1]["body"]["ingress_services"] = [{"proto": 6, "port": 1, "to_port": 65535}]
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(plan, fh)
+            rc, out, _ = self._cli(c, ["apply", path], answer="no")
+        shown = [line for line in out.splitlines() if "app=Web" in line]
+        self.assertTrue(shown)
+        self.assertTrue(all("1-65535/TCP" in line for line in shown), shown)
+        self.assertFalse(any("443/TCP" in line for line in shown), shown)
+
+    def test_apply_keeps_the_check_marks_when_it_rebuilds_the_summary(self):
+        r = {"type": "allow", "summary": "[check: was blocked] [allow] old text",
+             "body": {"consumers": [{"actors": "ams"}], "providers": [{"actors": "ams"}],
+                      "ingress_services": [{"proto": 6, "port": 22}]}}
+        self.assertEqual(rf.apply_summary(r),
+                         "[check: was blocked] [allow] All Workloads -> All Workloads : 22/TCP (intra-scope)")
+        r["body"]["enabled"] = False
+        self.assertTrue(rf.apply_summary(r).startswith("[check: was blocked] [disabled] "))
+
+    # 2. a stop for any reason keeps the result file, and an unknown outcome is reported
+    def _flaky(self, mode):
+        class Flaky(FakePCE):
+            posts = 0
+            def _send(s, m, u, body=None, headers=None):
+                if m == "POST" and u.endswith("/sec_rules"):
+                    s.posts += 1
+                    if s.posts == 3:
+                        if mode == "lost":
+                            super()._send(m, u, body, headers)
+                            return 0, {}, "timed out"
+                        if mode == "incomplete":
+                            import http.client
+                            super()._send(m, u, body, headers)
+                            raise http.client.IncompleteRead(b"x")
+                        if mode == "ctrlc":
+                            raise KeyboardInterrupt
+                        if mode in ("400", "503"):
+                            return int(mode), {}, "x"
+                        if mode == "504":
+                            super()._send(m, u, body, headers)
+                            return 504, {}, "gateway timeout"
+                return super()._send(m, u, body, headers)
+        return Flaky()
+
+    def test_a_stop_for_any_reason_keeps_the_result_file(self):
+        for mode, maybe in (("lost", True), ("incomplete", True), ("ctrlc", True), ("504", True),
+                            ("400", False), ("503", False)):
+            c = self._flaky(mode)
+            with tempfile.TemporaryDirectory() as d:
+                path = self._plan_file(d, c)
+                res = os.path.join(d, "res.json")
+                rc, out, err = self._cli(c, ["apply", path, "--result", res])
+                self.assertEqual(rc, 1, (mode, rc, err))
+                with open(res, encoding="utf-8") as fh:
+                    saved = json.load(fh)
+            on_pce = sum(len(rs["rules"]) for rs in c.draft_rule_sets)
+            added = [x for x in saved["rules"] if x["status"] == "added"]
+            maybes = [x for x in saved["rules"] if x["status"] == "maybe added"]
+            self.assertEqual(len(added), 2, mode)
+            self.assertEqual(len(maybes), 1 if maybe else 0, mode)
+            self.assertEqual(on_pce, 3 if mode in ("lost", "incomplete", "504") else 2, mode)
+            self.assertEqual("may have been added" in err, maybe, (mode, err))
+
+    def test_apply_checks_the_result_file_before_the_first_write(self):
+        c = FakePCE(flows=[])
+        with tempfile.TemporaryDirectory() as d:
+            path = self._plan_file(d, c)
+            c.calls.clear()
+            rc, out, err = self._cli(c, ["apply", path, "--result", os.path.join(d, "no-such-folder", "r.json")])
+        self.assertIn("Cannot write the result file", str(rc))
+        self.assertFalse([p for m, p, b in c.calls if m == "POST"])
+
+    # 3. a second run with the same result file keeps the first run's hrefs
+    def test_a_rerun_keeps_the_rules_the_first_run_added(self):
+        c = self._flaky("400")
+        with tempfile.TemporaryDirectory() as d:
+            path = self._plan_file(d, c)
+            res = os.path.join(d, "res.json")
+            self._cli(c, ["apply", path, "--result", res])
+            rc, out, err = self._cli(c, ["apply", path, "--result", res])
+            self.assertEqual(rc, 0, err)
+            with open(res, encoding="utf-8") as fh:
+                saved = json.load(fh)
+        on_pce = {r["href"] for rs in c.draft_rule_sets for r in rs["rules"]}
+        added = {x["href"] for x in saved["rules"] if x["status"] == "added"}
+        self.assertEqual(added, on_pce)
+
+    # 4. --loc and --role do not widen to every loc or role of a peer without that label
+    def test_loc_peer_without_a_loc_label_goes_to_review(self):
+        web = wl("web01", "app_web", "env_prod")
+        crm = wl("crm-ap01", "app_crm", "env_prod", "loc_tokyo", "role_ap")
+        c = FakePCE(flows=[flow(ep(web), ep(crm), 443)], workloads=[crm])
+        plan = rf.build_plan(c, "CRM", "Prod", loc="Tokyo", use_role=False, direction="in")
+        self.assertFalse([r for r in plan["rules"] if "app=Web" in r["summary"]])
+        self.assertTrue([m for m in plan["manual_review"] if "loc label" in m["hint"]])
+
+    def test_role_peer_without_a_role_label_is_marked(self):
+        web = wl("web01", "app_web", "env_prod")
+        crm = wl("crm-ap01", "app_crm", "env_prod", "role_ap")
+        c = FakePCE(flows=[flow(ep(web), ep(crm), 443)], workloads=[crm])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=True, direction="in")
+        web_rules = [r for r in plan["rules"] if "app=Web" in r["summary"]]
+        self.assertEqual(len(web_rules), 1)
+        self.assertTrue(web_rules[0]["summary"].startswith("[check: no role label] "))
+        self.assertTrue(any("no role label" in n for n in plan["notes"]))
+
+    # 5. --intra observed marks blocked traffic and scans, with evidence
+    def test_intra_observed_marks_blocked_traffic_and_scans(self):
+        c = FakePCE(flows=[flow(ep(CRM2), ep(CRM1), x, decision="blocked") for x in range(1, 300, 2)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in", intra_mode="observed")
+        intra = [r for r in plan["rules"] if r["direction"] == "intra"]
+        self.assertTrue(intra)
+        for r in intra:
+            self.assertIn("[check: was blocked]", r["summary"])
+            self.assertIs(r["body"]["enabled"], False)
+            self.assertTrue(r["evidence"]["services"])
+            self.assertIn("blocked", r["evidence"]["policy_decisions"])
+
+    def test_intra_all_is_never_disabled_as_a_scan(self):
+        c = FakePCE(flows=[flow(ep(CRM2), ep(CRM1), x) for x in range(1, 300, 2)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in")
+        intra = [r for r in plan["rules"] if r["direction"] == "intra"]
+        self.assertEqual(len(intra), 1)
+        self.assertNotEqual(intra[0]["body"].get("enabled"), False)
+        self.assertEqual(len(intra[0]["evidence"]["services"]), 150)
+
+    # 6. disabled policies and what the draft deletes
+    def _rs(self, **k):
+        return dict({"href": "/orgs/1/sec_policy/draft/rule_sets/50", "name": "CRM | Prod", "enabled": True,
+                     "scopes": [[{"label": {"href": H["app_crm"]}}, {"label": {"href": H["env_prod"]}}]],
+                     "rules": [], "deny_rules": []}, **k)
+
+    _INTRA = {"providers": [{"actors": "ams"}], "consumers": [{"actors": "ams"}],
+              "ingress_services": [{"href": "/orgs/1/sec_policy/draft/services/1"}],
+              "unscoped_consumers": False, "enabled": True,
+              "href": "/orgs/1/sec_policy/draft/rule_sets/50/sec_rules/1"}
+
+    def test_a_rule_the_draft_deletes_is_not_counted_as_existing(self):
+        c = FakePCE(existing_rule_sets=[self._rs(rules=[dict(self._INTRA, update_type="delete")])],
+                    flows=[flow(ep(WEB), ep(CRM2), 443)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in")
+        self.assertTrue([r for r in plan["rules"] if r["direction"] == "intra"])
+
+    def test_a_policy_the_draft_deletes_stops_the_plan(self):
+        c = FakePCE(existing_rule_sets=[self._rs(update_type="delete")], flows=[flow(ep(WEB), ep(CRM2), 443)])
+        with self.assertRaises(rf.PCEError) as cm:
+            rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in")
+        self.assertIn("deleted in the draft", str(cm.exception))
+
+    def test_a_disabled_policy_gets_a_note(self):
+        c = FakePCE(existing_rule_sets=[self._rs(enabled=False)], flows=[flow(ep(WEB), ep(CRM2), 443)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in")
+        self.assertTrue(any("is disabled" in n for n in plan["notes"]))
+
+    # Codex 3: FQDNs in IP lists
+    def test_ip_lists_with_fqdns_come_after_lists_without(self):
+        il = [{"href": "/i/1", "name": "SaaS", "ip_ranges": [{"from_ip": "198.51.100.1"}],
+               "fqdns": [{"fqdn": "*.amazonaws.com"}]},
+              {"href": "/i/2", "name": "Net", "ip_ranges": [{"from_ip": "198.51.100.0/30"}]},
+              {"href": "/i/3", "name": "API", "fqdns": [{"fqdn": "*.example.com"}]}]
+        m = rf.IPListMatcher(il)
+        self.assertEqual(m.match("198.51.100.1")["name"], "Net")
+        self.assertEqual(m.fqdn_match("api.example.com"), ["API"])
+        c = FakePCE(flows=[flow(ep(CRM1), ep(ip="203.0.113.9", fqdn="api.example.com"), 443)], ip_lists=il)
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="both")
+        item = [x for x in plan["manual_review"] if x.get("fqdn") == "api.example.com"][0]
+        self.assertIn("API", item["hint"])
+
+    # Codex 8: --no-traffic-allow report
+    def test_no_traffic_allow_report_names_every_peer(self):
+        from illumio_rf import cli
+        plan = rf.build_plan(FakePCE(), "CRM", "Prod", allow_from_traffic=False)
+        md = cli.render_report(plan)
+        self.assertNotIn("| None |", md)
+        self.assertNotIn("not in any IP list", md)
+        self.assertIn("### Workloads and IP addresses", md)
+        self.assertTrue(all(m.get("peer") and m.get("connections") for m in plan["manual_review"]))
+
+    # small ones
+    def test_skipped_traffic_is_counted_in_the_notes(self):
+        c = FakePCE(flows=[flow(ep(ip="10.9.9.9"), ep(CRM1), 3389, n=3), flow(ep(WEB), ep(CRM1), 445, n=3)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in", min_connections=10)
+        self.assertTrue(any("--min-connections" in n for n in plan["notes"]), plan["notes"])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in", exclude_ports={3389, 445})
+        self.assertTrue(any("Left out 2 flows" in n and "--exclude-port" in n for n in plan["notes"]))
+
+    def test_tcp_without_a_port_makes_no_rule(self):
+        f = flow(ep(WEB), ep(CRM2), 443)
+        f["service"].pop("port")
+        plan = rf.build_plan(FakePCE(flows=[f]), "CRM", "Prod", use_role=False, direction="in")
+        self.assertFalse([r for r in plan["rules"] if "app=Web" in r["summary"]])
+        self.assertTrue(any("without a port" in n for n in plan["notes"]))
+
+    def test_flows_outside_the_scope_are_counted(self):
+        class V(FakePCE):
+            def _send(s, m, u, b=None, headers=None):
+                if u.endswith("/download"):
+                    return 200, {}, json.dumps([{"src": ep(WEB), "dst": {"ip": "10.0.0.50",
+                                                 "virtual_service": {"href": "/v/1"}},
+                                                 "service": {"proto": 6, "port": 443}, "num_connections": 9}])
+                return super()._send(m, u, b, headers)
+        plan = rf.build_plan(V(), "CRM", "Prod", use_role=False, direction="in")
+        self.assertTrue(any("virtual service" in n for n in plan["notes"]))
+
+    def test_two_scanners_on_the_same_ports_are_both_in_the_evidence(self):
+        c = FakePCE(flows=[flow(ep(ip="10.200.0.%d" % i), ep(CRM1), x) for i in (9, 10) for x in range(1, 121)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in")
+        scans = [r for r in plan["rules"] if r["body"].get("enabled") is False]
+        self.assertEqual(len(scans), 1)
+        self.assertEqual(scans[0]["evidence"]["peer_ips"], ["10.200.0.10", "10.200.0.9"])
+
+    def test_many_quiet_ips_in_one_ip_list_are_not_a_scan(self):
+        c = FakePCE(flows=[flow(ep(ip="10.200.0.%d" % i), ep(CRM1), 1000 + i * 2) for i in range(1, 121)])
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False, direction="in")
+        self.assertFalse([r for r in plan["rules"] if r["body"].get("enabled") is False])
+
+    def test_files_with_a_bom_and_a_percent_in_the_secret_are_read(self):
+        from illumio_rf.config import load_config
+        with tempfile.TemporaryDirectory() as d:
+            ini = os.path.join(d, "x.ini")
+            with open(ini, "w", encoding="utf-8-sig") as fh:
+                fh.write("[pce]\nurl=https://pce.test\napi_key=a\napi_secret=b%zz\n")
+            saved = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("ILLUMIO_")}
+            try:
+                cfg = load_config(ini)
+            finally:
+                os.environ.update(saved)
+            self.assertEqual(cfg["api_secret"], "b%zz")
+            c = FakePCE(flows=[])
+            path = self._plan_file(d, c)
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            with open(path, "w", encoding="utf-8-sig") as fh:
+                fh.write(text)
+            rc, out, err = self._cli(c, ["apply", path], answer="no")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Cancelled", out)
+
+    def test_the_example_is_what_the_readme_command_makes(self):
+        import make_example
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "plan-crm-prod.json")
+            c = FakePCE()
+            real = rf._utcnow
+            rf._utcnow = lambda: make_example.FIXED_CLOCK
+            try:
+                self._cli(c, ["plan", "--app", "CRM", "--env", "Prod", "--outbound", "observed", "-o", path])
+            finally:
+                rf._utcnow = real
+            with open(path, encoding="utf-8") as fh:
+                made = json.load(fh)
+        with open(make_example.EXAMPLE, encoding="utf-8") as fh:
+            example = json.load(fh)
+        self.assertEqual([r["summary"] for r in made["rules"]], [r["summary"] for r in example["rules"]])
+
+    # third review
+    def test_unsupported_settings_stop_apply_before_any_write(self):
+        for k in ("machine_auth", "sec_connect", "stateless"):
+            c = FakePCE()
+            plan = rf.build_plan(c, "CRM", "Prod", use_role=False)
+            plan["rules"][1]["body"][k] = True
+            c.calls.clear()
+            with self.assertRaises(rf.PCEError) as cm:
+                rf.apply_plan(c, plan, log=lambda *a: None)
+            self.assertNotIsInstance(cm.exception, rf.ApplyStopped)
+            self.assertIn(k, str(cm.exception))
+            self.assertFalse([m for m, p, b in c.calls if m != "GET"], k)
+
+    def test_a_bad_setting_in_a_later_rule_stops_before_any_write(self):
+        for k, v in (("resolve_labels_as", ["workloads"]), ("enabled", "false"), ("unscoped_consumers", 1),
+                     ("description", 5)):
+            c = FakePCE()
+            plan = rf.build_plan(c, "CRM", "Prod", use_role=False)
+            plan["rules"][-1]["body"][k] = v
+            c.calls.clear()
+            with self.assertRaises(rf.PCEError) as cm:
+                rf.apply_plan(c, plan, log=lambda *a: None)
+            self.assertNotIsInstance(cm.exception, rf.ApplyStopped, k)
+            self.assertFalse([m for m, p, b in c.calls if m != "GET"], k)
+
+    def test_a_result_file_of_another_plan_is_refused(self):
+        c = FakePCE(flows=[])
+        with tempfile.TemporaryDirectory() as d:
+            path = self._plan_file(d, c)
+            res = os.path.join(d, "res.json")
+            self._cli(c, ["apply", path, "--result", res])
+            with open(path, encoding="utf-8") as fh:
+                other = json.load(fh)
+            other["generated_at"] = "2030-01-01T00:00:00Z"
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(other, fh)
+            c.calls.clear()
+            rc, out, err = self._cli(c, ["apply", path, "--result", res])
+        self.assertIn("another plan", str(rc))
+        self.assertFalse([p for m, p, b in c.calls if m == "POST"])
+
+    def test_a_rule_is_recorded_even_if_printing_it_fails(self):
+        c = FakePCE()
+        plan = rf.build_plan(c, "CRM", "Prod", use_role=False)
+
+        def log(m):
+            if m.startswith("  added 2"):
+                raise BrokenPipeError
+        with self.assertRaises(rf.ApplyStopped) as cm:
+            rf.apply_plan(c, plan, log=log)
+        added = [x["id"] for x in cm.exception.partial["rules"] if x["status"] == "added"]
+        self.assertEqual(added, ["1", "2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,8 @@ Write guard: only these writes are sent.
   PUT    /orgs/{org}/traffic_flows/async_queries/{id}/update_rules
   DELETE /orgs/{org}/traffic_flows/async_queries/{id}          deleting a traffic query
 Nothing in the draft policy is ever changed or deleted.
+
+The API key is sent only over HTTPS, only to the PCE given in the settings, and never along a redirect.
 """
 
 import base64
@@ -57,12 +59,22 @@ def check_write_allowed(method, path):
             .format(method, p))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Do not follow redirects: urllib would send the Authorization header to the new address too."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class PCEClient:
     def __init__(self, url, org_id, api_key, api_secret,
                  ca_bundle=None, timeout=60, max_retries=3):
-        if not url.startswith("https://") and not url.startswith("http://"):
+        if url.lower().startswith("http://"):
+            raise PCEError("The PCE URL must start with https://. The API key is not sent over plain HTTP.")
+        if not url.lower().startswith("https://"):
             url = "https://" + url
         self.base = url.rstrip("/")
+        self._origin = self._origin_of(self.base)
         self.org_id = int(org_id)
         self.timeout = timeout
         self.max_retries = max_retries
@@ -73,6 +85,12 @@ class PCEClient:
             self._ssl = ssl.create_default_context(cafile=ca_bundle)
         else:
             self._ssl = ssl.create_default_context()
+        self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=self._ssl), _NoRedirect)
+
+    @staticmethod
+    def _origin_of(url):
+        u = urllib.parse.urlsplit(url)
+        return (u.scheme.lower(), (u.hostname or "").lower(), u.port or (443 if u.scheme.lower() == "https" else 80))
 
     # ------------------------------------------------------------------ basics
     @property
@@ -80,7 +98,11 @@ class PCEClient:
         return "/orgs/{}".format(self.org_id)
 
     def _url(self, path, params=None):
-        if path.startswith("http"):
+        if "://" in path or path.startswith("//"):
+            # an href from a plan file or a response may point somewhere else: never send the key there
+            if self._origin_of(path) != self._origin:
+                raise PCEError("Refused to send a request to {}, which is not the PCE in the settings ({})"
+                               .format(path.split("?")[0], self.base))
             url = path
         else:
             if not path.startswith(API_PREFIX):
@@ -103,7 +125,10 @@ class PCEClient:
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl) as r:
+            if self._origin_of(url) != self._origin:
+                raise PCEError("Refused to send a request to {}, which is not the PCE in the settings ({})"
+                               .format(url.split("?")[0], self.base))
+            with self._opener.open(req, timeout=self.timeout) as r:
                 return r.status, dict(r.headers.items()), r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             return e.code, dict(e.headers.items()) if e.headers else {}, \
@@ -162,13 +187,16 @@ class PCEClient:
             # the PCE may have stopped at its limit for normal requests: read the whole list
             # as an async job instead
             full = self._get_collection_async(path, params)
-            if full is not None:
-                data = full
+            if full is None:
+                # rules built from part of a list could pick a wider IP list or miss a policy
+                raise PCEError("{}: the PCE returned {} objects, its limit for a normal request, and the rest "
+                               "could not be read. Nothing was done; try again later".format(path, len(data)))
+            data = full
         # X-Total-Count counts objects before filters such as key= and labels= are applied,
-        # so warn only when the result hit max_results.
+        # so stop only when the result hit max_results.
         total = headers.get("X-Total-Count") or headers.get("x-total-count")
         if len(data) >= int(params["max_results"]) and total and int(total) > len(data):
-            print("[warning] {}: got {} of {} objects. Raise max_results or narrow the filter".format(path, len(data), total), file=sys.stderr)
+            raise PCEError("{}: got {} of {} objects. Narrow the filter".format(path, len(data), total))
         return data
 
     def _strip_api(self, href):
@@ -282,23 +310,16 @@ class PCEClient:
         for attempt in range(1, len(waits) + 2):
             q = self.post(self.org_path + "/traffic_flows/async_queries", body)
             href = q["href"]
-            status = q.get("status")
-            while status not in ("completed", "failed", "killed", "cancelled", "cancel_requested"):
-                if time.time() > deadline:
-                    raise PCEError("Traffic query timed out: " + href)
-                time.sleep(poll_interval)
-                try:
-                    q = self.get(href)
-                except PCEError as e:
-                    if e.status != 404:
-                        raise
-                    # the PCE sometimes drops a query while it runs: treat it as failed and retry
-                    q = {"status": "failed", "error": "the query disappeared from the PCE (HTTP 404)"}
-                status = q.get("status")
-            if status == "completed":
-                break
-            self._delete_query(href)
-            detail = {k: v for k, v in q.items() if k not in ("query_parameters", "href", "status")}
+            try:
+                status = self._wait_for_query(q, href, poll_interval, deadline)
+                if status == "completed":
+                    if update_rules:
+                        self._update_rules(href, poll_interval, deadline)
+                    return self.get(href + "/download") or []
+                detail = {k: v for k, v in q.items() if k not in ("query_parameters", "href", "status")}
+            finally:
+                # every query the tool made is deleted, also after a timeout or an error
+                self._delete_query(href)
             if status != "failed" or attempt > len(waits):
                 raise PCEError("Traffic query ended with status {} after {} tries: {} {}".format(
                     status, attempt, href, json.dumps(detail, ensure_ascii=False)[:500]))
@@ -306,13 +327,25 @@ class PCEClient:
             print("[warning] Traffic query failed. The PCE may be busy, trying again in {} seconds: {}".format(
                 wait, href), file=sys.stderr)
             time.sleep(wait)
-        if update_rules:
-            self._update_rules(href, poll_interval, deadline)
-        try:
-            flows = self.get(href + "/download")
-        finally:
-            self._delete_query(href)
-        return flows or []
+
+    def _wait_for_query(self, q, href, poll_interval, deadline):
+        """Wait until the query ends. q is updated in place with the last status."""
+        status = q.get("status")
+        while status not in ("completed", "failed", "killed", "cancelled", "cancel_requested"):
+            if time.time() > deadline:
+                raise PCEError("Traffic query timed out: " + href)
+            time.sleep(poll_interval)
+            try:
+                got = self.get(href)
+            except PCEError as e:
+                if e.status != 404:
+                    raise
+                # the PCE sometimes drops a query while it runs: treat it as failed and retry
+                got = {"status": "failed", "error": "the query disappeared from the PCE (HTTP 404)"}
+            q.clear()
+            q.update(got or {})
+            status = q.get("status")
+        return status
 
     def _delete_query(self, href):
         """Delete a traffic query this tool made, so they do not pile up on the PCE."""

@@ -32,7 +32,7 @@ python -m unittest discover -s tests -v
 
 When all tests pass, the last line shows `OK`.
 
-The plan built from this made-up data is in plan-crm-prod.md and plan-crm-prod.json in the examples folder. `python tests/make_example.py` makes them again. If a change to the tool changes the plan, a unit test fails; make them again then.
+The plan that `plan --app CRM --env Prod --outbound observed` builds from this made-up data is in plan-crm-prod.md and plan-crm-prod.json in the examples folder. `python tests/make_example.py` makes them again. If a change to the tool changes the plan, a unit test fails; make them again then.
 
 ### The fake PCE
 
@@ -112,8 +112,8 @@ This is the plan from `plan --app CRM --env Prod --role --outbound observed`. Th
 | Rule | Policy | Source | Destination | Services | Traffic used |
 |---|---|---|---|---|---|
 | 1 | CRM \| Prod | All Workloads | All Workloads | All Services | 1, 10, 12, 13 |
-| 2 | CRM \| Prod | app=Backup, env=Prod | role=DB | 5432/TCP, marked `[check: was blocked]` | 24 |
-| 3 | CRM \| Prod | app=CRM, env=Dev | role=AP | 22/TCP | 4 |
+| 2 | CRM \| Prod | app=Backup, env=Prod | role=DB | 5432/TCP, marked `[check: no role label]` and `[check: was blocked]` | 24 |
+| 3 | CRM \| Prod | app=CRM, env=Dev | role=AP | 22/TCP, marked `[check: no role label]` | 4 |
 | 4 | CRM \| Prod | app=Monitor, env=Prod, role=Mon | role=AP | 9100/TCP, 161/UDP | 20, 22 |
 | 5 | CRM \| Prod | app=Monitor, env=Prod, role=Mon | role=DB | S-ICMP, 161/UDP | 19, 21 |
 | 6 | CRM \| Prod | app=Web, env=Prod, role=Web | role=AP | 443/TCP, 8080-8083/TCP, 8443/TCP | 2, 3, 14 to 16 |
@@ -125,7 +125,7 @@ This is the plan from `plan --app CRM --env Prod --role --outbound observed`. Th
 | 12 | CRM \| Prod | IP list Partner-v6 | role=AP | 443/TCP | 29 |
 | 13 | CRM \| Prod | role=AP | IP list External | 53/TCP, 53/UDP | 8, 34, 35 |
 | 14 | CRM \| Prod | role=AP | IP list Partner-v6 | 443/TCP | 37 |
-| 15 | Backup \| Prod | app=CRM, env=Prod, role=DB | All Workloads | 873/TCP | 33 |
+| 15 | Backup \| Prod | app=CRM, env=Prod, role=DB | All Workloads | 873/TCP, marked `[check: no role label]` | 33 |
 | 16 | Web \| Prod | app=CRM, env=Prod, role=AP | role=Web | 443/TCP | 32 |
 | 17 | Web \| Prod | app=CRM, env=Prod, role=DB | role=Web | 443/TCP | 7 |
 
@@ -135,6 +135,7 @@ Points to note:
 - Rule 5 does not include mon01's OS=Linux label.
 - Rule 7 holds only 51515/TCP, a port 49152 or above. The same peer's 443/TCP and the rest go into rule 6, and 51515/TCP gets a rule of its own.
 - Rule 9 is disabled as a possible port scan. 10.200.0.10, in the same IP list, gets its own rule 10.
+- Rules 2, 3 and 15 are for peers without a role label, so they allow every role of the peer's app and are marked `[check: no role label]`.
 - Rules 15 to 17 go into the destination apps' policies, so they are shown under "Policies of other apps".
 - Port 0 in traffic 18 gets no rule; only its count appears in the notes.
 - IGMP in traffic 23 has no usable service, so it is left out of rule 4 and reported in the notes.
@@ -174,6 +175,18 @@ The other tests change the data above as far as each needs.
 | The "Needs review" list | IP addresses not in any IP list other than Any are shown one per line, busiest first, by FQDN when there is one. Peers with only ports 49152+ are only counted |
 | Rules for sent traffic | None by default. `--outbound` accepts only `none` and `observed` |
 | Saving the plan | The JSON file holds only what `apply` reads, and `apply` works from it. The .md file lists all rules and the whole "Needs review" list. The command's output shows only the 20 busiest peers |
+| Plan safety | IP lists are chosen by how many addresses the whole list allows, and lists that hold every address are never used. A disabled existing rule is not treated as the same as an enabled one, and the rule is marked. `--min-connections` also applies inside the app. With `--no-traffic-allow`, labeled peers are listed under "Needs review" too. If a list cannot be read to the end, the plan stops |
+| Checks before apply writes | If a policy's scope changed after the plan was made, or a rule in the plan is broken, nothing is written. If an unexpected error happens after a write, the record of added rules is kept |
+| verify's verdict | If some flows have no draft decision, or the flows hit the limit, it does not say the workloads can move. ICMP flows of different types are not merged |
+| Where the API key goes | `http://` URLs are refused. Requests go only to the configured PCE host and port, and redirects are not followed |
+| Traffic queries | Queries the tool made are deleted after a timeout or an error too |
+| Labels the peer lacks | With `--loc`, a peer without a loc label goes to "Needs review". With `--role`, a rule for a peer without a role label is marked `[check: no role label]` |
+| Policies and rules in the draft | A policy the draft deletes stops the plan, a disabled policy gets a note, and a rule the draft deletes is not counted as existing |
+| Traffic inside the app | With `--intra observed`, blocked traffic and possible scans are marked, with the evidence. With `--intra all`, the All Services rule is never disabled as a scan |
+| IP lists and FQDNs | A list that also holds FQDNs is chosen after lists without them. A destination whose FQDN is in an FQDN-only list says so in "Needs review". For an IP list, the scan check counts the ports of each address, and two addresses with the same ports are both in the evidence |
+| Traffic left out | Flows left out by `--exclude-port` and `--min-connections`, TCP and UDP flows without a port, and flows outside the scope are counted in the notes. TCP and UDP without a port get no rule |
+| What apply shows and records | Rules are shown as made from the body that is written. A stop for any reason, Ctrl+C or a broken answer included, keeps the result file, and a rule whose answer was lost is recorded as `maybe added`. The result file is checked before the first write, and a second run keeps the rules of the first. A result file of another plan is refused. A rule is recorded even if printing it fails, and a 504 counts as `maybe added`. Unsupported settings such as `machine_auth` and broken values in any rule stop apply before the first write |
+| Files | A plan file and a config file with a BOM are read, and a `%` in a config value is kept. The example is what the README command makes |
 | Display and settings | Long port lists are shortened in the command's output. Protocols are shown by name. Settings are read from environment variables |
 
 ## Test on a real PCE
@@ -213,9 +226,9 @@ Tests that write ask for `yes` before they start and before they delete what the
 
 | Tests | What is checked |
 |---|---|
-| Tests that read | `check` connects, and stops with a clear error when settings are missing. `plan` and `verify` work with every option. `apply` refuses an answer other than `yes`, a missing plan file, a file that is not a plan, a plan from another PCE or org, and a plan with a deny rule. Lists of more than 500 items are read. Connecting through a proxy works. Connecting with the CA in `ILLUMIO_CA_BUNDLE` works, and an unrelated CA stops with a certificate error. The traffic queries illumio-rf made are gone from the PCE at the end |
+| Tests that read | `check` connects, and stops with a clear error when settings are missing. `plan` and `verify` work with every option. `apply` refuses an answer other than `yes`, a missing plan file, a file that is not a plan, a plan from another PCE or org, and a plan with a deny rule. Lists of more than 500 items are read. Connecting through a proxy works. Connecting with the CA in `ILLUMIO_CA_BUNDLE` works, and an unrelated CA stops with a certificate error. The traffic queries illumio-rf made are gone from the PCE at the end. The `update_type` values of the draft policies and rules are recorded |
 | `--write` | Rules added with `apply` are in the draft. A second `apply`, and a rebuilt plan, add nothing. `--force` and `--ruleset-name` work. A policy with two scopes makes `plan` stop. The PCE accepts every kind of rule illumio-rf makes |
-| `--e2e` | After the plan's rules are in the draft, the only traffic left in `verify`'s list is traffic to port 0, traffic covered by disabled rules, and traffic under "Needs review" |
+| `--e2e` | After the plan's rules are in the draft, the only traffic left in `verify`'s list is traffic to port 0, traffic covered by disabled rules, and traffic under "Needs review". `verify` must also have read flows and found a draft decision for every one, without hitting the limit |
 | `--bulk` | A list of more than 500 labels is read in full |
 | `--large` | 300 rules can be added with `apply`, and a second run adds nothing |
 
@@ -224,7 +237,7 @@ Tests that write ask for `yes` before they start and before they delete what the
 | Tests | Created | At the end |
 |---|---|---|
 | `--write` | Labels app=RF-TEST-APP, app=RF-TEST-APP-B and env=RF-TEST. The unmanaged workload rf-test-wl1. The IP list RF-TEST IPL. Draft policies whose names start with RF-TEST | All deleted |
-| `--e2e` | The plan's rules, in the target app's policy and in the policies of the apps it talks to | The added rules are deleted. The changed policies stay in the draft, so revert them in Draft View |
+| `--e2e` | The plan's rules, in the target app's policy and in the policies of the apps it talks to | Only the rules the PCE reported creating in that run are deleted. The changed policies stay in the draft, so revert them in Draft View |
 | `--bulk` | 510 labels from app=RF-TEST-BULK-0001. Labels are not part of the draft and appear in the PCE at once. Creating and deleting them takes about 3 minutes | All deleted |
 | `--large` | The label app=RF-TEST-APP-LARGE, a policy of the same name, and 300 rules | All deleted |
 

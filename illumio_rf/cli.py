@@ -119,12 +119,15 @@ def cmd_verify(args):
         print("\n[Flows with no allow rule in the draft. Full Enforcement would block them]")
         _print_table(res["would_block"], ["src", "dst", "service", "draft_decision", "connections"])
     print("\nResult:")
-    if res["draft_available"] and not res["would_block"]:
-        print("  The draft policy allows all {} observed flows.".format(res["flow_count"]))
-        print("  Once the draft is provisioned, the workloads can move to Full Enforcement.")
-    elif res["draft_available"]:
+    if res["would_block"]:
         print("  {} flows would be blocked. Add allow rules for the ones you need.".format(
             len(res["would_block"])))
+    if res["complete"] and not res["would_block"]:
+        print("  The draft policy allows all {} observed flows.".format(res["flow_count"]))
+        print("  Once the draft is provisioned, the workloads can move to Full Enforcement.")
+    elif not res["complete"]:
+        print("  Not every flow could be checked, so this does not show whether the workloads can move to "
+              "Full Enforcement. See the notes below.")
     print("  Managed workloads not in Full Enforcement: {}".format(res["not_full_count"]))
     for n in res["notes"]:
         print("* " + n)
@@ -167,7 +170,7 @@ def _print_review(items, report=None):
     for m in items:
         if m.get("kind") != "ip":
             print("  - [{}] {}: {}  {} connections".format(
-                m.get("direction", "inbound"), m.get("peer") or m.get("peer_ip") or m.get("peer_workload"),
+                m.get("direction", "inbound"), m.get("peer"),
                 _svc_text(m["services"]), m.get("connections", sum(m["services"].values())
                                                if isinstance(m["services"], dict) else "?")))
             print("      -> {}".format(m["hint"]))
@@ -319,7 +322,8 @@ def render_report(plan):
         L += ["## Needs review", "", "No rules were made for the traffic below, so the apply command will not allow it.", ""]
         wl = [m for m in review if m.get("kind") != "ip"]
         if wl:
-            L += ["### Workloads without labels", "", "| Direction | Peer | Services | Connections | What to do |",
+            head = "### Workloads and IP addresses" if any(m.get("kind") == "address" for m in wl) else "### Workloads"
+            L += [head, "", "| Direction | Peer | Services | Connections | What to do |",
                   "|---|---|---|---|---|"]
             for m in wl:
                 L.append("| {} | {} | {} | {} | {} |".format(
@@ -369,12 +373,16 @@ def print_summary(plan, report, path):
         print("  Rules to check: {} marked [check: ...], {} disabled as possible port scans".format(checks, off))
     review = plan.get("manual_review") or []
     if review:
-        wl = len([m for m in review if m.get("kind") != "ip"])
+        wl = len([m for m in review if m.get("kind") == "workload"])
+        addr = len([m for m in review if m.get("kind") == "address"])
         src = len([m for m in review if m.get("kind") == "ip" and m.get("direction") == "inbound"])
         dst = len([m for m in review if m.get("kind") == "ip" and m.get("direction") == "outbound"])
         print("\nNeeds review: no rules were made for {} peers".format(len(review)))
-        print("  {} workloads without an app or env label, {} sources and {} destinations not in any IP list".format(
-            wl, src, dst))
+        if addr:
+            print("  {} workloads and {} IP addresses".format(wl, addr))
+        if src or dst or not addr:
+            print("  {} workloads, {} sources and {} destinations not in any IP list".format(
+                wl, src, dst))
     print("\nNotes: {}. They are in the report.".format(len(plan.get("notes") or [])))
     print("\nSaved the plan to {} and the report to {}".format(path, report))
     print("Read the report first. To add the rules to the draft policy, then run the apply command:")
@@ -440,7 +448,7 @@ def _plan_age_days(plan):
 
 def cmd_apply(args):
     try:
-        with open(args.plan, encoding="utf-8") as fh:
+        with open(args.plan, encoding="utf-8-sig") as fh:
             plan = json.load(fh)
     except OSError as e:
         raise SystemExit("Cannot read the plan file: {}".format(e))
@@ -448,6 +456,9 @@ def cmd_apply(args):
         raise SystemExit("The plan file is not valid JSON: {}".format(e))
     if not isinstance(plan, dict) or "rules" not in plan:
         raise SystemExit("The file is not a plan made by the plan command: " + args.plan)
+    rf.check_plan(plan)
+    # show what will be written, made from the rule bodies, in case the file was edited by hand
+    plan = dict(plan, rules=[dict(r, summary=rf.apply_summary(r)) for r in plan["rules"]])
     c, cfg = _client(args)
     if plan.get("pce") and plan["pce"].rstrip("/") != cfg["url"].rstrip("/") and not args.force:
         raise SystemExit("The plan was made on {} but you are connected to {}. Use --force to go on."
@@ -465,15 +476,72 @@ def cmd_apply(args):
         if ans.strip().lower() != "yes":
             print("Cancelled.")
             return
+    ident = {"pce": cfg["url"].rstrip("/"), "org_id": getattr(c, "org_id", None) or plan.get("org_id"),
+             "plan_made": plan.get("generated_at"), "scope": plan.get("scope")}
+    prior = _start_result(args.result, ident) if args.result else None
     try:
         res = rf.apply_plan(c, plan)
     except rf.ApplyStopped as e:
         if args.result:
-            _save(e.partial, args.result)
+            _save_result(merge_result(prior, e.partial, ident), args.result)
             print("Saved the rules added before the stop to " + args.result, file=sys.stderr)
         raise
     if args.result:
-        _save(res, args.result)
+        _save_result(merge_result(prior, res, ident), args.result)
+
+
+def _save_result(res, path):
+    """Save the result. If that fails after rules were added, print it so the hrefs are not lost."""
+    try:
+        _save(res, path)
+    except OSError as e:
+        print("Could not save the result to {}: {}. This is what it holds:".format(path, e), file=sys.stderr)
+        print(json.dumps(res, ensure_ascii=False, indent=2), file=sys.stderr)
+
+
+def _start_result(path, ident):
+    """Read an earlier result file, and make sure the file can be written before anything is added.
+
+    An earlier file is kept only if it is for the same PCE, org and plan: rule ids are numbered again
+    each time a plan is made, so the records of another plan cannot be merged.
+    """
+    prior = None
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                prior = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise SystemExit("Cannot read the result file {}: {}. Choose another --result file.".format(path, e))
+        if not isinstance(prior, dict) or not isinstance(prior.get("rules"), list):
+            raise SystemExit("The file {} is not a result of the apply command. Choose another --result file."
+                             .format(path))
+        if prior.get("plan") != ident:
+            raise SystemExit("The result file {} is for another plan, PCE or org. Nothing was added. Choose "
+                             "another --result file.".format(path))
+    try:
+        _save(merge_result(prior, {"rulesets": {}, "rules": []}, ident), path)
+    except OSError as e:
+        raise SystemExit("Cannot write the result file: {}".format(e))
+    return prior
+
+
+def merge_result(prior, res, ident=None):
+    """Keep what earlier runs of the same plan added. A rule added before stays 'added'."""
+    if ident is not None:
+        res = dict(res, plan=ident)
+    if not prior:
+        return res
+    out = dict(res, rulesets=dict(prior.get("rulesets") or {}, **(res.get("rulesets") or {})))
+    rules = {}
+    for x in (prior.get("rules") or []) + (res.get("rules") or []):
+        k = (x.get("ruleset"), x.get("id"))
+        old = rules.get(k)
+        if old and old.get("status", "added") in ("added", "maybe added") and \
+                x.get("status") == "already in the draft":
+            x = dict(x, status="added")  # the earlier run added it
+        rules[k] = x
+    out["rules"] = list(rules.values())
+    return out
 
 
 # --------------------------------------------------------------- arguments
@@ -484,7 +552,6 @@ def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-c", "--config",
                         help="config file. Default: ./illumio.ini, then ~/.illumio-rf.ini")
-    common.add_argument("--json", action="store_true", help="print the result as JSON")
     scope = argparse.ArgumentParser(add_help=False)
     scope.add_argument("--app", required=True, help="value of the target app label")
     scope.add_argument("--env", help="value of the target env label. Default: every environment of the app")
@@ -512,8 +579,8 @@ def build_parser():
     s.add_argument("-o", "--output",
                    help="JSON file to save the plan to. A Markdown report with the same name is saved next to it")
     s.add_argument("--ruleset-name",
-                   help="policy (rule set) for the target app. Default: the draft policy whose scope matches, "
-                        "or a new one named 'app | env'")
+                   help="policy (rule set) for the target app. Default: the draft policy named 'app | env' whose "
+                        "only scope is the target, or a new one with that name")
     s.add_argument("--intra", choices=["all", "observed"], default="all",
                    help="traffic inside the app. all: All Services. observed: only observed ports. Default: all")
     s.add_argument("--no-traffic", action="store_true",
@@ -534,6 +601,7 @@ def build_parser():
 
     s = sub.add_parser("verify", parents=[common, scope],
                        help="check whether the workloads can move to Full Enforcement")
+    s.add_argument("--json", action="store_true", help="print the result as JSON")
     s.set_defaults(func=cmd_verify)
 
     s = sub.add_parser("apply", parents=[common], help="add a plan to the draft policy")
