@@ -1,0 +1,14 @@
+illumio.ini
+*.pyc
+__pycache__/
+plan*.json
+plan*.md
+result*.json
+*.csv
+*.json
+live-test-out/
+
+# synthetic examples are committed
+!examples/*.json
+!examples/*.md
+!examples/*.csv
